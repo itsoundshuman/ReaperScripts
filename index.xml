@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<index version="1" name="It Sounds Human" commit="6a6b7b218b242087af24f57688985d62aa8e8f99">
+<index version="1" name="It Sounds Human" commit="8cf9724bac096ce2d9adabbbb1692ae5df71a425">
   <category name="Items">
     <reapack name="Strip Silence (It Sounds Human).lua" type="script" desc="Strip Silence - 4 actions (It Sounds Human)">
       <metadata>
@@ -40,6 +40,21 @@ Changes in 3.01:
         <source main="main" file="Strip Silence - Shared (It Sounds Human).lua">https://github.com/itsoundshuman/ReaperScripts/raw/6a6b7b218b242087af24f57688985d62aa8e8f99/Items/Strip%20Silence%20-%20Shared%20(It%20Sounds%20Human).lua</source>
         <source main="main" file="Strip Silence - Shared &amp; Ripple (It Sounds Human).lua">https://github.com/itsoundshuman/ReaperScripts/raw/6a6b7b218b242087af24f57688985d62aa8e8f99/Items/Strip%20Silence%20-%20Shared%20&amp;%20Ripple%20(It%20Sounds%20Human).lua</source>
         <source file="Silence Edit Core (No Load, Keep Here).lua">https://github.com/itsoundshuman/ReaperScripts/raw/6a6b7b218b242087af24f57688985d62aa8e8f99/Items/Silence%20Edit%20Core%20(No%20Load,%20Keep%20Here).lua</source>
+      </version>
+      <version name="3.02" author="Juanchis" time="2026-12-24T23:11:55Z">
+        <changelog><![CDATA[Actions:
+- Strip Silence: cuts each item's own silences, leaves the gaps.
+- Ripple per Track: same cuts, then closes the gaps on that track only.
+- Shared: cuts where all selected items are silent, leaves the gaps.
+- Shared & Ripple: same cuts on all tracks, then closes the gaps.
+
+Changes in 3.02:
+- The fade-in now uses the steep fast start curve, also in REAPER 7.81 and later.]]></changelog>
+        <source main="main">https://github.com/itsoundshuman/ReaperScripts/raw/8cf9724bac096ce2d9adabbbb1692ae5df71a425/Items/Strip%20Silence%20(It%20Sounds%20Human).lua</source>
+        <source main="main" file="Strip Silence - Ripple per Track (It Sounds Human).lua">https://github.com/itsoundshuman/ReaperScripts/raw/8cf9724bac096ce2d9adabbbb1692ae5df71a425/Items/Strip%20Silence%20-%20Ripple%20per%20Track%20(It%20Sounds%20Human).lua</source>
+        <source main="main" file="Strip Silence - Shared (It Sounds Human).lua">https://github.com/itsoundshuman/ReaperScripts/raw/8cf9724bac096ce2d9adabbbb1692ae5df71a425/Items/Strip%20Silence%20-%20Shared%20(It%20Sounds%20Human).lua</source>
+        <source main="main" file="Strip Silence - Shared &amp; Ripple (It Sounds Human).lua">https://github.com/itsoundshuman/ReaperScripts/raw/8cf9724bac096ce2d9adabbbb1692ae5df71a425/Items/Strip%20Silence%20-%20Shared%20&amp;%20Ripple%20(It%20Sounds%20Human).lua</source>
+        <source file="Silence Edit Core (No Load, Keep Here).lua">https://github.com/itsoundshuman/ReaperScripts/raw/8cf9724bac096ce2d9adabbbb1692ae5df71a425/Items/Silence%20Edit%20Core%20(No%20Load,%20Keep%20Here).lua</source>
       </version>
     </reapack>
   </category>
