@@ -37,7 +37,7 @@ All settings are in the **SETTINGS** block at the top of the Core file.
     //   Shared & Ripple: every track, selected or not.
     //   The other three: selected items only.
  8. FADES               applyFades()
-    // Fade-in (8 ms, FADE_IN_SHAPE, low-pass) on every selected item and
+    // Fade-in (8 ms, steep fast start, low-pass) on every selected item and
     // every piece that starts at a cut. 5 ms fade-out on every piece that
     // ends at a cut.
 ```

@@ -1,6 +1,6 @@
 -- @description Strip Silence - 4 actions (It Sounds Human)
 -- @author Juanchis
--- @version 3.01
+-- @version 3.02
 -- @changelog
 --   Actions:
 --   - Strip Silence: cuts each item's own silences, leaves the gaps.
@@ -8,8 +8,8 @@
 --   - Shared: cuts where all selected items are silent, leaves the gaps.
 --   - Shared & Ripple: same cuts on all tracks, then closes the gaps.
 --
---   Changes in 3.01:
---   - Added this description of the actions. The scripts work the same.
+--   Changes in 3.02:
+--   - The fade-in now uses the steep fast start curve, also in REAPER 7.81 and later.
 -- @links
 --   YouTube https://www.youtube.com/@itsoundshuman
 --   Instagram https://www.instagram.com/itsoundshuman

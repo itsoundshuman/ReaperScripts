@@ -37,12 +37,11 @@ SE.S = {
   PADDING           = 0.25,   -- silence kept before/after the sound (s)
 
   FADE_IN_LEN       = 0.008,  -- fade-in on every piece (s). 0.008 s = 8 ms
-  FADE_IN_SHAPE     = 1,      -- 1 = "Fast start" in REAPER's fade shape list
+  FADE_IN_SHAPE     = 3,      -- steep fast start (REAPER 7.80 and earlier)
+  FADE_IN_DIR       = 1.0,    -- the same curve in REAPER 7.81 and later:
+  FADE_IN_DIR2      = 0.0,    --   curvature and S parameter, both -1..1
   FADE_OUT_LEN      = 0.005,  -- tiny fade-out before each cut, avoids clicks (s)
   FADE_IN_LPF       = true,   -- low-pass fade-in (I_FADELPF, recent REAPER versions)
-  -- From REAPER 7.81 the API sets the curve with D_FADEINDIR_NEW and
-  -- D_FADEINDIR2_NEW instead of C_FADEINSHAPE, so FADE_IN_SHAPE may have no
-  -- effect there.
 
   COUNT_MUTED_ITEMS = true,   -- muted selected items still count as "sound"
   MOVE_MARKERS      = true,   -- "Shared & Ripple" action: ripple markers/regions
@@ -289,11 +288,19 @@ local function undoPreview()
 end
 
 --== 8. fades ==-----------------------------------------------------
+-- REAPER 7.81 replaced the fade shape number with two curvature values.
+local NEW_FADES = (tonumber(r.GetAppVersion():match("^%d+%.%d+")) or 0) >= 7.81
+
 local function applyFades(fadeIn, fadeOut)
   for it in pairs(fadeIn) do
     if r.ValidatePtr2(0, it, "MediaItem*") then
       r.SetMediaItemInfo_Value(it, "D_FADEINLEN", S.FADE_IN_LEN)
-      r.SetMediaItemInfo_Value(it, "C_FADEINSHAPE", S.FADE_IN_SHAPE)
+      if NEW_FADES then
+        r.SetMediaItemInfo_Value(it, "D_FADEINDIR_NEW", S.FADE_IN_DIR)
+        r.SetMediaItemInfo_Value(it, "D_FADEINDIR2_NEW", S.FADE_IN_DIR2)
+      else
+        r.SetMediaItemInfo_Value(it, "C_FADEINSHAPE", S.FADE_IN_SHAPE)
+      end
       if S.FADE_IN_LPF then                                     -- &1 = fade-in, &2 = fade-out
         local lpf = math.floor(r.GetMediaItemInfo_Value(it, "I_FADELPF"))
         r.SetMediaItemInfo_Value(it, "I_FADELPF", lpf | 1)
