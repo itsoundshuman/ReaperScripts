@@ -1,0 +1,25 @@
+# Regenerates index.xml (what ReaPack reads) after every push to main.
+name: reapack-index
+on:
+  push:
+    branches: [main]
+    paths-ignore: [index.xml]
+permissions:
+  contents: write
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # reapack-index reads the commit history
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.2"
+      - run: sudo apt-get update && sudo apt-get install -y pandoc
+      - run: gem install reapack-index
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          reapack-index --name "It Sounds Human" --commit
+          git push
