@@ -1,8 +1,15 @@
 -- @description Strip Silence - 4 actions (It Sounds Human)
 -- @author Juanchis
--- @version 3.0
+-- @version 3.01
 -- @changelog
---   First public release.
+--   Actions:
+--   - Strip Silence: cuts each item's own silences, leaves the gaps.
+--   - Ripple per Track: same cuts, then closes the gaps on that track only.
+--   - Shared: cuts where all selected items are silent, leaves the gaps.
+--   - Shared & Ripple: same cuts on all tracks, then closes the gaps.
+--
+--   Changes in 3.01:
+--   - Added this description of the actions. The scripts work the same.
 -- @links
 --   YouTube https://www.youtube.com/@itsoundshuman
 --   Instagram https://www.instagram.com/itsoundshuman
