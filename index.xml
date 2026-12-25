@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<index version="1" name="It Sounds Human" commit="e004a0cf9e1630ea5b35062d8ef0303dc02f340e">
+<index version="1" name="It Sounds Human" commit="8ecceb6168bf19e67d3a7e95a5707c2a0149baec">
   <category name="Items">
     <reapack name="Strip Silence (It Sounds Human).lua" type="script" desc="Strip Silence - 4 actions (It Sounds Human)">
       <metadata>
@@ -86,6 +86,31 @@ First public version:
 - Detect key: listens for 30 to 60 seconds and shows the two most likely keys. Click one to set the crossovers.
 - Layouts: Grid, Overlay and Energy map.]]></changelog>
         <source file="../Multiband Lissajous (It Sounds Human).jsfx">https://github.com/itsoundshuman/ReaperScripts/raw/e004a0cf9e1630ea5b35062d8ef0303dc02f340e/Meters/Multiband%20Lissajous%20(It%20Sounds%20Human).jsfx</source>
+      </version>
+    </reapack>
+    <reapack name="Stereo Metering Tools (It Sounds Human).eel" type="script" desc="Stereo Metering Tools (It Sounds Human)">
+      <metadata>
+        <description><![CDATA[{\rtf1\ansi\deff0{\fonttbl{\f0 \fswiss Helvetica;}{\f1 \fmodern Courier;}}
+{\colortbl;\red255\green0\blue0;\red0\green0\blue255;}
+\widowctrl\hyphauto
+
+{\pard \ql \f0 \sa180 \li0 \fi0 \outlinelevel0 \b \fs36 Stereo Metering Tools\par}
+{\pard \ql \f0 \sa180 \li0 \fi0 Analyzes the selected stereo item without playing it, and shows the whole song in one window that you can dock.\par}
+{\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab {\b Correlation:} the line is green from +0.3 to +0.8, orange from -0.8 to -0.3, and yellow everywhere else. The mono sum is drawn behind it.\par}
+{\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab {\b Mid over Side:} Mid goes up and Side goes down, on the same scale. The color is the frequency range with the most energy.\par}
+{\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab {\b Markers and regions:} your project's markers and regions are drawn on top.\sa180\par}
+{\pard \ql \f0 \sa180 \li0 \fi0 Click to move the edit cursor. Press A to analyze the selected item again and D to dock, or right-click for the menu.\par}
+}
+]]></description>
+        <link rel="website" href="https://www.youtube.com/@itsoundshuman">YouTube</link>
+        <link rel="website" href="https://www.instagram.com/itsoundshuman">Instagram</link>
+      </metadata>
+      <version name="0.1" author="Juanchis" time="2026-12-25T01:32:28Z">
+        <changelog><![CDATA[Action:
+- Stereo Metering Tools: correlation and Mid over Side of the selected item, for the whole song at once.
+
+First public version.]]></changelog>
+        <source main="main">https://github.com/itsoundshuman/ReaperScripts/raw/8ecceb6168bf19e67d3a7e95a5707c2a0149baec/Meters/Stereo%20Metering%20Tools%20(It%20Sounds%20Human).eel</source>
       </version>
     </reapack>
   </category>
