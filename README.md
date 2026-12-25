@@ -1,5 +1,5 @@
 # ReaperScripts
-Some scripts that I find useful for my workflow.
+Some scripts and effects that I find useful for my workflow.
 
 By Juanchis, It Sounds Human · [YouTube](https://www.youtube.com/@itsoundshuman) · [Instagram](https://www.instagram.com/itsoundshuman)
 
@@ -11,8 +11,8 @@ By Juanchis, It Sounds Human · [YouTube](https://www.youtube.com/@itsoundshuman
    ```
    https://github.com/itsoundshuman/ReaperScripts/raw/main/index.xml
    ```
-3. Go to **Extensions > ReaPack > Browse packages...**, find **Strip Silence** and install it.
-4. In the Action list, search for `It Sounds Human`.
+3. Go to **Extensions > ReaPack > Browse packages...**, find **Strip Silence** or **Multiband Lissajous + Correlation** and install it.
+4. Search for `It Sounds Human`: scripts are in the Action list, effects in the FX browser.
 
 To update, run **Extensions > ReaPack > Synchronize packages**.
 
@@ -29,6 +29,16 @@ Each action analyzes the selected items, tints the silences red and opens a revi
 
 By default it removes silences of 3 s or longer below -45 dB peak, and keeps 0.25 s on each side. The settings are at the top of `Silence Edit Core (No Load, Keep Here).lua`. ReaPack overwrites that file when it updates, so note any changes you make.
 
+## Multiband Lissajous + Correlation
+
+A JSFX meter that shows the stereo image and the correlation of a track or mix in 3 to 5 bands. Audio passes through untouched, with zero latency.
+
+- **Detect key:** play the verse or chorus for at least 30 seconds, then click one of the two keys it suggests to set the crossovers. It's an estimate, so check it by ear.
+- **Crossovers:** one per octave, on the flat 2 and the 4th of the key. Drag them to set your own.
+- **Layouts:** Grid, Overlay and Energy map.
+
+It installs in `Effects/It Sounds Human`.
+
 ## License
 
-[MIT](LICENSE): use, modify and share these scripts freely, as long as you keep the copyright notice.
+[MIT](LICENSE): use, modify and share these scripts and effects freely, as long as you keep the copyright notice.

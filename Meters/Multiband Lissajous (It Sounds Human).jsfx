@@ -1,0 +1,1345 @@
+desc:Multiband Lissajous + Correlation (It Sounds Human)
+// @author Juanchis
+// @version 0.13
+// @changelog
+//   Effect:
+//   - Multiband Lissajous + Correlation: stereo image and correlation per band, with the crossovers set by the key of the song.
+//
+//   First public version:
+//   - 3 to 5 bands, one crossover per octave.
+//   - Detect key: listens for 30 to 60 seconds and shows the two most likely keys. Click one to set the crossovers.
+//   - Layouts: Grid, Overlay and Energy map.
+// @links
+//   YouTube https://www.youtube.com/@itsoundshuman
+//   Instagram https://www.instagram.com/itsoundshuman
+// @provides
+//   . > ../
+// @about
+//   # Multiband Lissajous + Correlation
+//
+//   Shows the stereo image and the correlation of a track or mix, split into 3 to 5 bands. Audio passes through untouched, with zero latency.
+//
+//   - **Bands:** + adds a crossover on top and - removes the top one.
+//   - **Detect key:** play the verse or chorus for at least 30 seconds, then click one of the two keys it suggests. E is major, Em is minor.
+//   - **Crossovers:** one per octave, on the flat 2 and the 4th of the key. Drag them to set your own.
+//   - **Show controls:** key presets, band slope, averaging, source, layout, colors and test signals.
+//
+//   The key is an estimate, so check it by ear.
+
+//tags: analysis metering stereo phase correlation goniometer
+//
+// METER mode: matched IIR crossovers, zero latency.
+// The identical filters run on both signals of each pair, so the Lissajous
+// shape, the correlation and the energy map are not changed by the filtering.
+// Limitation (by design): IIR phase differs BETWEEN bands, so do not read
+// timing band-to-band from this. That is for a later linear-phase
+// "Measurement" mode.
+//
+// Routing for A vs B: put this on a 4-channel track.
+//   A = channels 1/2 (summed to mono), B = channels 3/4 (summed to mono).
+// Audio passes through untouched. This plugin only looks.
+//
+// Threading rule: @sample only WRITES the ring buffer + wpos.
+// @gfx only READS them. @gfx uses g_-prefixed names (or function locals),
+// because @sample and @gfx share one variable namespace across two threads.
+// When @gfx changes a slider it sets need_recalc; @block does the recalc
+// on the audio thread.
+// NOTE: EEL2 has no scientific notation. Write 0.000001, never 1e-6.
+
+in_pin:Input L (A)
+in_pin:Input R (A)
+in_pin:Sidechain L (B)
+in_pin:Sidechain R (B)
+out_pin:Output L
+out_pin:Output R
+
+options:gfx_hz=60
+options:no_meter
+
+slider1:nbands=4<3,5,1>-Bands
+slider2:steep=1<0,1,1{12 dB/oct,24 dB/oct}>-Band slope
+slider3:avg_ms=300<20,1000,1>-Correlation averaging (ms)
+slider4:src=0<0,1,1{L vs R,A vs B}>-Source
+slider5:persist=80<0,99,1>-Persistence (%)
+slider6:drawmode=0<0,1,1{Dots,Lines}>-Draw
+slider7:autoscale=0<0,1,1{Off,On}>-Normalize each band
+slider8:zoom_db=0<-24,24,0.1>-Scope zoom (dB)
+slider9:ov_alpha=45<5,100,1>-Overlay opacity (%)
+slider10:ov_blend=0<0,1,1{Additive,Normal}>-Overlay blend
+slider11:layout=1<0,2,1{Grid,Overlay,Energy map}>-Layout
+slider12:colmode=1<0,1,1{Single,Frequency}>-Colors
+slider13:testsig=0<0,4,1{Off,Mono noise,Polarity flip,Decorrelated noise,Comb 1 ms}>-Test signal
+slider14:panel=0<0,1,1{Hidden,Shown}>-Controls panel
+slider15:xo1=311.1<20,20000,0.1>-Crossover 1 (Hz)
+slider16:xo2=784<20,20000,0.1>-Crossover 2 (Hz)
+slider17:xo3=1244.5<20,20000,0.1>-Crossover 3 (Hz)
+slider18:xo4=3136<20,20000,0.1>-Crossover 4 (Hz)
+
+@init
+N     = 16384;              // ring length per band, per axis
+MAXB  = 5;
+DLYN  = 1024;               // comb-test delay line
+NST   = 22;                 // color stops
+XOS   = 15;                 // slider number of crossover 1
+// correlation bar colors:
+//   -1 to CNEG yellow | CNEG to -CMID orange | -CMID to +CMID yellow
+//   +CMID to CPOS the band's color | CPOS to +1 yellow
+// lowest band: yellow up to CLOW, then the band's color up to +1
+CNEG  = -0.8;  CMID = 0.3;  CPOS = 0.8;  CLOW = 0.7;
+
+bufx  = 0;                  // MAXB*N
+bufy  = bufx + MAXB*N;      // MAXB*N
+lpc   = bufy + MAXB*N;      // 5 per crossover: low-pass  b0 b1 b2 a1 a2
+hpc   = lpc  + MAXB*5;      // 5 per crossover: high-pass b0 b1 b2 a1 a2
+fst   = hpc  + MAXB*5;      // 16 per band: HP X/Y x2 stages, LP X/Y x2 stages
+axy   = fst  + MAXB*16;     // running <xy>
+axx   = axy  + MAXB;        // running <xx>
+ayy   = axx  + MAXB;        // running <yy>
+alev  = ayy  + MAXB;        // slow level, for per-band display normalization
+dly   = alev + MAXB;        // DLYN
+xof   = dly  + DLYN;        // MAXB   crossovers in use (audio thread)
+cstop = xof  + MAXB;        // NST*3  color stops
+gcol  = cstop + NST*3;      // MAXB*3 band colors (gfx thread)
+NBIN  = 92;                 // energy-map direction bins (multiple of 4: M, R, S and L
+                            // each sit exactly on the centre of a bin)
+hist  = gcol + MAXB*3;      // MAXB*NBIN energy-map histograms (gfx thread)
+EMR   = 24;                 // energy-map radius range, dB (24 keeps band widths distinct)
+
+// ---- segmented-control labels (string slots) ----
+strcpy(10, "12 dB/oct");  strcpy(11, "24 dB/oct");
+strcpy(12, "L vs R");     strcpy(13, "A vs B");
+strcpy(14, "Dots");       strcpy(15, "Lines");
+strcpy(16, "Off");        strcpy(17, "On");
+strcpy(18, "Grid");       strcpy(19, "Overlay");     strcpy(20, "Energy map");
+strcpy(21, "Single");     strcpy(22, "Frequency");
+strcpy(23, "Additive");   strcpy(24, "Normal");
+strcpy(25, "Off");        strcpy(26, "Mono");        strcpy(27, "Flip");
+strcpy(28, "Decorr.");    strcpy(29, "Comb");
+strcpy(40, "C");  strcpy(41, "C#"); strcpy(42, "D");  strcpy(43, "D#");
+strcpy(44, "E");  strcpy(45, "F");  strcpy(46, "F#"); strcpy(47, "G");
+strcpy(48, "G#"); strcpy(49, "A");  strcpy(50, "A#"); strcpy(51, "B");
+
+// ---- REAPER "Spectral peaks" gradient, sampled from the settings window ----
+// Stop k sits at 14 Hz * 2.576^(k/3): every third stop lands on the labels
+// 14 / 36 / 92 / 237 / 613 / 1583 / 4091 Hz. Outside 14 Hz - 10.5 kHz it holds.
+function setst(i, r, g, b) ( cstop[i*3] = r/255; cstop[i*3+1] = g/255; cstop[i*3+2] = b/255; );
+setst( 0,  95, 35,255);  setst( 1, 162, 36,255);  setst( 2, 239, 38,255);   // 14 Hz
+setst( 3, 255, 37,197);  setst( 4, 255, 36,126);  setst( 5, 255, 36, 67);   // 36 Hz
+setst( 6, 255, 60, 41);  setst( 7, 255,122, 47);  setst( 8, 255,193, 57);   // 92 Hz
+setst( 9, 243,255, 67);  setst(10, 168,255, 65);  setst(11, 104,255, 64);   // 237 Hz
+setst(12,  47,255, 63);  setst(13,  43,255, 98);  setst(14,  42,255,158);   // 613 Hz
+setst(15,  42,255,221);  setst(16,  38,213,255);  setst(17,  34,144,255);   // 1583 Hz
+setst(18,  32, 76,255);  setst(19,  46, 34,255);  setst(20, 112, 35,255);   // 4091 Hz
+setst(21, 181, 36,255);
+
+// ================= DSP (audio thread) =================
+
+// transposed direct form II biquad; st = 2 state slots
+function bq(v, cf, st) local(o)
+(
+  o = cf[0]*v + st[0];
+  st[0] = cf[1]*v - cf[3]*o + st[1];
+  st[1] = cf[2]*v - cf[4]*o;
+  o;
+);
+
+function recalc() local(i, f, w0, cw, al, a0, c)
+(
+  nb = max(3, min(MAXB, floor(nbands + 0.5)));
+  i = 0;
+  loop(nb - 1,
+    f = max(20, min(slider(XOS + i), srate * 0.45));
+    i > 0 ? f = max(f, xof[i-1] * 1.01);
+    xof[i] = f;
+    // Butterworth sections (Q = 0.7071). Two in series = Linkwitz-Riley 24.
+    w0 = 2 * $pi * f / srate;
+    cw = cos(w0);
+    al = sin(w0) / (2 * 0.70710678);
+    a0 = 1 + al;
+    c = lpc + i*5;
+    c[0] = (1 - cw) * 0.5 / a0;  c[1] = (1 - cw) / a0;   c[2] = c[0];
+    c[3] = -2 * cw / a0;         c[4] = (1 - al) / a0;
+    c = hpc + i*5;
+    c[0] = (1 + cw) * 0.5 / a0;  c[1] = -(1 + cw) / a0;  c[2] = c[0];
+    c[3] = -2 * cw / a0;         c[4] = (1 - al) / a0;
+    i += 1;
+  );
+
+  ca = 1 - exp(-1 / (avg_ms * 0.001 * srate));   // correlation window
+  cl = 1 - exp(-1 / (0.4 * srate));              // display level, fixed 400 ms
+  dsamp = floor(0.001 * srate);                  // 1 ms comb delay
+
+  // clear filter/averager state only when the signal path itself changes
+  (nb != p_nb || src != p_src || testsig != p_test || steep != p_steep) ? (
+    memset(fst, 0, MAXB*16);
+    memset(axy, 0, MAXB*4);
+    p_nb = nb;  p_src = src;  p_test = testsig;  p_steep = steep;
+  );
+);
+
+// ================= KEY DETECTION (audio thread) =================
+// Mono sum -> about 6 kHz -> 8192-point FFT. Spectral peaks above their local
+// floor go into a fine pitch histogram (10 bins per semitone). The histogram
+// is corrected for tuning, folded into 12 notes and compared with major and
+// minor key profiles (mean of Krumhansl-Kessler and Faraldo's bgate and edma).
+KFN   = 8192;               // FFT size
+KHOP  = 2048;               // samples (at about 6 kHz) between analyses
+KFIRST = 30;                // seconds of music before the first answer
+KLAST  = 60;                // seconds of music at which it stops refining
+kfft  = 458752;             // KFN*2, must not cross a 65536 boundary
+kring = kfft + KFN*2;       // KFN
+kwin  = kring + KFN;        // KFN
+kmag  = kwin + KFN;         // KFN/2 + 1
+kcum  = kmag + KFN;         // KFN/2 + 2
+kfine = kcum + KFN;         // 600 fine pitch bins, MIDI 35.5 .. 95.5
+kchr  = kfine + 600;        // 12
+kprof = kchr + 12;          // 24
+kten  = kprof + 24;         // 12 best score per tonic
+kmod  = kten + 12;          // 12 mode per tonic: 0 major, 1 minor
+
+function kset(i, a, b, c) ( kprof[i] = a; kprof[i+1] = b; kprof[i+2] = c; );
+kset( 0, 0.66141, -0.29957, 0.02574);   // major
+kset( 3, -0.23994, 0.17584, 0.08501);
+kset( 6, -0.26329, 0.40685, -0.27793);
+kset( 9, 0.00336, -0.16813, -0.10934);
+kset(12, 0.67571, -0.26637, -0.02112);   // minor
+kset(15, 0.20781, -0.26384, 0.00911);
+kset(18, -0.28722, 0.35954, -0.01627);
+kset(21, -0.27472, 0.02450, -0.14714);
+kd_i = 0;
+loop(KFN, kwin[kd_i] = 0.5 - 0.5*cos(2*$pi*kd_i/KFN);  kd_i += 1; );
+
+// anti-alias low-pass: four biquads = 8th-order Butterworth at 2.3 kHz
+function kd_coef(q) instance(b0, b1, a1, a2, s0, s1) local(w, al, a0)
+(
+  w = 2 * $pi * 2300 / srate;  al = sin(w) / (2*q);  a0 = 1 + al;
+  b0 = (1 - cos(w)) * 0.5 / a0;  b1 = 2 * b0;
+  a1 = -2 * cos(w) / a0;  a2 = (1 - al) / a0;
+  s0 = s1 = 0;
+);
+function kd_lp(v) instance(b0, b1, a1, a2, s0, s1) local(o)
+(
+  o = b0*v + s0;  s0 = b1*v - a1*o + s1;  s1 = b0*v - a2*o;  o;
+);
+
+function kd_start()
+(
+  kd_dec = max(1, floor(srate / 6000 + 0.5));   // decimation factor
+  kd_fs  = srate / kd_dec;
+  kf1.kd_coef(0.5098);  kf2.kd_coef(0.6013);  kf3.kd_coef(0.9);  kf4.kd_coef(2.5629);
+  memset(kring, 0, KFN);  memset(kfine, 0, 600);
+  kd_w = kd_c = kd_n = kd_pend = kd_hops = kd_fill = kd_e = kd_a = 0;
+  kd_sec = 0;  kd_ans = 0;  kd_st = 1;
+);
+
+// one FFT: add its spectral peaks to the fine pitch histogram
+function kd_frame() local(i, h, a, m, g, fl, d, p, lo, hi)
+(
+  i = 0;
+  loop(KFN,
+    kfft[i*2] = kring[(kd_w + i) % KFN] * kwin[i];  kfft[i*2+1] = 0;  i += 1;
+  );
+  fft(kfft, KFN);  fft_permute(kfft, KFN);
+  h = min(KFN/2, floor(2200 / kd_fs * KFN));
+  i = 0;  kcum[0] = 0;
+  loop(h,
+    kmag[i] = sqrt(sqr(kfft[i*2]) + sqr(kfft[i*2+1]));
+    kcum[i+1] = kcum[i] + kmag[i];  i += 1;
+  );
+  i = 8;
+  loop(h - 9,
+    m = kmag[i];  a = kmag[i-1];  g = kmag[i+1];
+    m > a && m >= g ? (
+      lo = max(0, i - 24);  hi = min(h, i + 25);
+      fl = (kcum[hi] - kcum[lo]) / (hi - lo);           // local floor
+      m > 2.5 * fl ? (
+        d = a - 2*m + g;  d = d < 0 ? 0.5 * (a - g) / d : 0;
+        p = 12 * log((i + d) * kd_fs / KFN / 440) / log(2) + 69;
+        p >= 35.5 && p < 95.5 ? kfine[floor((p - 35.5) * 10)] += sqrt(m);
+      );
+    );
+    i += 1;
+  );
+);
+
+// answer from what has been heard so far
+function kd_decide() local(i, k, m, x, y, w, n, t, mx, sx, sc, b1, b2)
+(
+  x = y = i = 0;                                         // tuning offset
+  loop(600,
+    t = 2 * $pi * ((i % 10) + 0.5) / 10 - $pi;           // -pi..pi = -50..+50 cents
+    x += kfine[i] * cos(t);  y += kfine[i] * sin(t);  i += 1;
+  );
+  t = atan2(y, x) / (2 * $pi);
+  memset(kchr, 0, 12);
+  i = 0;
+  loop(600,
+    n = 35.5 + (i + 0.5) / 10 - t;                       // corrected pitch
+    k = floor(n + 0.5);  w = cos($pi * (n - k));
+    kchr[k % 12] += kfine[i] * w * w;  i += 1;
+  );
+  mx = i = 0;  loop(12, mx += kchr[i] / 12;  i += 1; );
+  sx = i = 0;  loop(12, sx += sqr(kchr[i] - mx);  i += 1; );
+  k = 0;
+  loop(12,
+    kten[k] = -1;  m = 0;
+    loop(2,
+      sc = i = 0;
+      loop(12, sc += (kchr[(i + k) % 12] - mx) * kprof[m*12 + i];  i += 1; );
+      sc = sx > 0 ? sc / sqrt(sx) : -1;
+      kten[k] = max(kten[k], sc);  m += 1;
+    );
+    kmod[k] = kchr[(k + 3) % 12] > kchr[(k + 4) % 12];   // mode = the stronger third
+    k += 1;
+  );
+  b1 = 0;  k = 1;  loop(11, kten[k] > kten[b1] ? b1 = k;  k += 1; );
+  b2 = b1 == 0 ? 1 : 0;  k = 0;
+  loop(12, k != b1 && kten[k] > kten[b2] ? b2 = k;  k += 1; );
+  kd_k1 = b1;  kd_k2 = b2;  kd_m1 = kmod[b1];  kd_m2 = kmod[b2];  kd_top = kten[b1];  kd_gap = kten[b1] - kten[b2];
+  kd_spr = mx > 0 ? sqrt(sx / 12) / mx : 0;
+  // drums or noise alone: weak match, all notes about equal, or a single note
+  kd_clear = kd_top >= 0.5 && kd_spr > 0.5 && kd_spr < 1.6;
+  kd_ans = 1;
+);
+
+// called from @block
+function kd_run()
+(
+  kd_cmd == 1 ? kd_start() : kd_cmd == 2 ? kd_st = 0;
+  kd_cmd = 0;
+  kd_st == 1 && kd_pend ? (
+    kd_pend = 0;
+    kd_fill = min(4, kd_fill + 1);
+    // count only while there is signal (above about -60 dBFS)
+    kd_fill == 4 && kd_e > 0.000001 ? (
+      kd_frame();  kd_hops += 1;
+      kd_sec = kd_hops * KHOP / kd_fs;
+      kd_sec >= KFIRST ? kd_decide();
+      kd_sec >= KLAST ? kd_st = 2;
+    );
+  );
+);
+
+// ================= GFX helpers (gfx thread only) =================
+
+// Retina: the layout is in points. g_s = 2 on a Retina display, else 1.
+// These wrappers turn points into real pixels. The scope buffers are drawn
+// directly in pixels.
+function w_rect(x, y, w, h, fl) local(px, py)
+(
+  px = floor(x * g_s + 0.5);  py = floor(y * g_s + 0.5);
+  gfx_rect(px, py, floor((x + w) * g_s + 0.5) - px, floor((y + h) * g_s + 0.5) - py, fl);
+);
+function w_line(x0, y0, x1, y1)
+(
+  x0 == x1 ? gfx_rect(floor(x0 * g_s), min(y0, y1) * g_s, g_s, abs(y1 - y0) * g_s, 1) :
+  y0 == y1 ? gfx_rect(min(x0, x1) * g_s, floor(y0 * g_s), abs(x1 - x0) * g_s, g_s, 1) :
+             gfx_line(x0 * g_s, y0 * g_s, x1 * g_s, y1 * g_s, 1);
+);
+function w_circ(x, y, r, fl, aa) ( gfx_circle(x * g_s, y * g_s, r * g_s, fl, aa); );
+function w_str(str) ( gfx_x = floor(g_tx * g_s);  gfx_y = floor(g_ty * g_s);  gfx_drawstr(str); );
+
+function colfor(f, dst) local(cp, ci, ct)
+(
+  cp = log(max(f, 1) / 14) / log(2.576) * 3;
+  cp = max(0, min(NST - 1, cp));
+  ci = floor(cp);  ci >= NST - 1 ? ci = NST - 2;
+  ct = cp - ci;
+  dst[0] = cstop[ci*3]   * (1 - ct) + cstop[ci*3+3] * ct;
+  dst[1] = cstop[ci*3+1] * (1 - ct) + cstop[ci*3+4] * ct;
+  dst[2] = cstop[ci*3+2] * (1 - ct) + cstop[ci*3+5] * ct;
+);
+
+function g_xo(i) ( slider(XOS + i); );
+
+// frequency as short text into string s
+function g_ftxt(f, s) ( f < 1000 ? sprintf(s, "%d", f + 0.5) : sprintf(s, "%.1fk", f / 1000); );
+
+// band range label into #g_lbl
+function g_label(bi)
+(
+  bi == 0 ? (
+    g_ftxt(g_xo(0), #g_fa);  sprintf(#g_lbl, "< %s Hz", #g_fa);
+  ) : bi == g_nb - 1 ? (
+    g_ftxt(g_xo(bi - 1), #g_fa);  sprintf(#g_lbl, "> %s Hz", #g_fa);
+  ) : (
+    g_ftxt(g_xo(bi - 1), #g_fa);  g_ftxt(g_xo(bi), #g_fb);
+    sprintf(#g_lbl, "%s - %s Hz", #g_fa, #g_fb);
+  );
+);
+
+function g_setcol(bi)
+(
+  colmode ? gfx_set(gcol[bi*3], gcol[bi*3+1], gcol[bi*3+2])
+          : gfx_set(0.35, 1, 0.55);
+);
+
+function g_scale(bi)
+(
+  g_sc = g_zoom;
+  autoscale ? g_sc *= min(0.3 / sqrt(max(2 * alev[bi], 0.000000000001)), 300);
+  g_sc;
+);
+
+// plot the new samples of band bi into the current gfx_dest
+function g_plot(bi, half, k, ds) local(j, idx, fx, fy, px, py, lx, ly, first)
+(
+  first = 1;  j = 0;
+  loop(g_npts,
+    idx = g_w - g_cnt + j;  idx < 0 ? idx += N;
+    fx = bufx[bi*N + idx];
+    fy = bufy[bi*N + idx];
+    // rotated goniometer: M up, S horizontal, L upper-left, R upper-right
+    px = half + (fy - fx) * k;
+    py = half - (fy + fx) * k;
+    drawmode ? (
+      first ? first = 0 : gfx_line(lx, ly, px, py, 1);
+    ) : (
+      gfx_rect(px, py, ds, ds);
+    );
+    lx = px;  ly = py;
+    j += g_step;
+  );
+);
+
+function g_corr(bi) local(d)
+(
+  d = axx[bi] * ayy[bi];
+  g_valid = d > 0.00000000000001;
+  g_valid ? max(-1, min(1, axy[bi] / sqrt(d))) : 0;
+);
+
+// color zone of a correlation value: 0 orange, 1 yellow, 2 the band's own color
+function g_czone(bi, cv)
+(
+  cv >= CNEG && cv < -CMID ? 0 :
+  bi == 0 ? (cv >= CLOW ? 2 : 1) :
+  cv >= CMID && cv <= CPOS ? 2 : 1;
+);
+
+// correlation bar; labels = draw -1 / value / +1 underneath
+function g_bar(bi, bx, by, bw, labels) local(cv, cx, ex, tw, th)
+(
+  cv = g_corr(bi);
+  cx = bx + bw * 0.5;
+  gfx_mode = 0;
+  gfx_set(1, 1, 1, 0.1);
+  w_rect(bx, by, bw, 8, 1);
+  g_valid ? (
+    g_czone(bi, cv) == 2 ? ( g_setcol(bi);  gfx_a = 0.9; ) :
+    g_czone(bi, cv) == 1 ? gfx_set(0.95, 0.8, 0.2, 0.9) :
+                           gfx_set(1, 0.5, 0.1, 0.9);
+    ex = cx + cv * bw * 0.5;
+    w_rect(min(cx, ex), by, max(abs(ex - cx), 1), 8, 1);
+    sprintf(#g_ct, "%.2f", cv);
+  ) : (
+    #g_ct = "--";
+  );
+  gfx_set(1, 1, 1, 0.5);
+  w_line(cx, by - 2, cx, by + 9);
+  labels ? (
+    gfx_set(1, 1, 1, 0.45);
+    g_tx = bx;  g_ty = by + 11;  w_str("-1");
+    gfx_measurestr("+1", tw, th);  tw /= g_s;  th /= g_s;
+    g_tx = bx + bw - tw;  g_ty = by + 11;  w_str("+1");
+    gfx_set(1, 1, 1, 0.95);
+    gfx_measurestr(#g_ct, tw, th);  tw /= g_s;  th /= g_s;
+    g_tx = cx - tw * 0.5;  g_ty = by + 11;  w_str(#g_ct);
+  );
+);
+
+// Lissajous guides + frame + M / S / L / R labels
+function g_guides(sx, sy, sz) local(tw, th)
+(
+  gfx_mode = 0;
+  gfx_set(1, 1, 1, 0.13);
+  w_line(sx + sz*0.5, sy, sx + sz*0.5, sy + sz);    // M axis
+  w_line(sx, sy + sz*0.5, sx + sz, sy + sz*0.5);    // S axis
+  gfx_set(1, 1, 1, 0.06);
+  w_line(sx, sy, sx + sz, sy + sz);                 // L axis
+  w_line(sx + sz, sy, sx, sy + sz);                 // R axis
+  gfx_set(1, 1, 1, 0.25);
+  w_rect(sx, sy, sz, sz, 0);
+
+  gfx_set(1, 1, 1, 0.55);
+  gfx_measurestr("M", tw, th);  tw /= g_s;  th /= g_s;
+  g_tx = sx + sz*0.5 - tw*0.5;  g_ty = sy + 3;  w_str("M");
+  g_tx = sx + 5;  g_ty = sy + 3;  w_str(#g_lch);
+  gfx_measurestr(#g_rch, tw, th);  tw /= g_s;  th /= g_s;
+  g_tx = sx + sz - tw - 5;  g_ty = sy + 3;  w_str(#g_rch);
+  gfx_measurestr("S", tw, th);  tw /= g_s;  th /= g_s;
+  g_tx = sx + 4;  g_ty = sy + sz*0.5 - th - 2;  w_str("S");
+  g_tx = sx + sz - tw - 4;  g_ty = sy + sz*0.5 - th - 2;  w_str("S");
+);
+
+// ---- UI widgets ----
+function ui_hit(x, y, w, h) ( g_mx >= x && g_mx < x + w && g_my >= y && g_my < y + h; );
+
+function setsl(n, v)
+(
+  slider(n) != v ? (
+    slider(n) = v;
+    sliderchange(2 ^ (n - 1));
+    slider_automate(2 ^ (n - 1));
+    need_recalc = 1;
+  );
+);
+
+function ui_label(x, y, h, s) local(tw, th)
+(
+  gfx_set(0.6, 0.63, 0.68, 1);
+  gfx_measurestr(s, tw, th);  tw /= g_s;  th /= g_s;
+  g_tx = x;  g_ty = floor(y + (h - th) * 0.5);
+  w_str(s);
+);
+
+// segmented control, labels in string slots sbase .. sbase+n-1; returns value
+function ui_seg(x, y, w, h, val, n, sbase) local(i, sw, sx, tw, th, hot)
+(
+  sw = w / n;
+  i = 0;
+  loop(n,
+    sx = x + i * sw;
+    hot = ui_hit(sx, y, sw, h);
+    i == val ? gfx_set(0.24, 0.52, 0.78, 1) :
+    hot      ? gfx_set(0.23, 0.25, 0.29, 1) :
+               gfx_set(0.16, 0.17, 0.2, 1);
+    w_rect(floor(sx) + (i > 0), y, ceil(sw) - (i > 0), h, 1);
+    i == val ? gfx_set(1, 1, 1, 1) : gfx_set(0.72, 0.75, 0.8, 1);
+    gfx_measurestr(sbase + i, tw, th);  tw /= g_s;  th /= g_s;
+    g_tx = floor(sx + (sw - tw) * 0.5);  g_ty = floor(y + (h - th) * 0.5);
+    w_str(sbase + i);
+    g_click && hot ? val = i;
+    i += 1;
+  );
+  val;
+);
+
+// parse a typed number (digits, one '.', leading '-'); sets g_pok
+function g_parse(str) local(i, n, c, v, sg, dec, sc)
+(
+  v = 0;  sg = 1;  dec = 0;  sc = 1;  g_pok = 0;
+  i = 0;  n = strlen(str);
+  loop(n,
+    c = str_getchar(str, i);
+    c == '-' ? sg = -1 :
+    c == '.' ? dec = 1 :
+    c >= '0' && c <= '9' ? (
+      g_pok = 1;
+      dec ? ( sc *= 0.1;  v += (c - '0') * sc; ) : v = v * 10 + (c - '0');
+    );
+    i += 1;
+  );
+  v * sg;
+);
+
+// horizontal value bar, value text inside, right-aligned.
+// Drag = relative (a click alone never changes the value).
+// Double-click = type a value (Enter applies, Esc cancels, click away applies).
+// Returns the (possibly new) value; the caller writes the slider when
+// g_drag == id or g_commit == id.
+function ui_slider(id, x, y, w, h, val, vmin, vmax, lg, txt) local(t, tw, th, hot, now)
+(
+  hot = ui_hit(x, y, w, h);
+  t = lg ? log(val / vmin) / log(vmax / vmin) : (val - vmin) / (vmax - vmin);
+  t = max(0, min(1, t));
+
+  g_edit == id && g_click && !hot ? (          // click away = apply
+    g_ev = g_parse(#g_ebuf);
+    g_pok ? ( g_commit = id;  g_commitv = g_ev; );
+    g_edit = 0;
+  );
+  g_click && hot && g_edit != id ? (
+    now = time_precise();
+    now - g_lct < 0.35 && g_lcid == id ? (
+      g_edit = id;  g_efresh = 1;  g_drag = 0;
+      val == floor(val) ? sprintf(#g_ebuf, "%d", val) : sprintf(#g_ebuf, "%.1f", val);
+    ) : (
+      g_drag = id;  g_d0x = g_mx;  g_d0t = t;
+    );
+    g_lct = now;  g_lcid = id;
+  );
+  g_drag == id ? (
+    t = max(0, min(1, g_d0t + (g_mx - g_d0x) / w));
+    val = lg ? vmin * (vmax / vmin) ^ t : vmin + (vmax - vmin) * t;
+  );
+  g_commit == id ? (
+    val = max(vmin, min(vmax, g_commitv));
+    t = lg ? log(val / vmin) / log(vmax / vmin) : (val - vmin) / (vmax - vmin);
+  );
+
+  g_edit == id ? (
+    gfx_set(0.1, 0.11, 0.13, 1);
+    w_rect(x, y, w, h, 1);
+    gfx_set(0.24, 0.52, 0.78, 1);
+    w_rect(x, y, w, h, 0);
+    gfx_set(1, 1, 1, 1);
+    gfx_measurestr(#g_ebuf, tw, th);  tw /= g_s;  th /= g_s;
+    g_tx = x + 8;  g_ty = floor(y + (h - th) * 0.5);
+    g_efresh ? ( gfx_set(0.24, 0.52, 0.78, 0.6);  w_rect(x + 6, g_ty, tw + 4, th, 1);  gfx_set(1, 1, 1, 1); );
+    w_str(#g_ebuf);
+    (time_precise() * 2) % 2 < 1 ? w_line(x + 9 + tw, y + 4, x + 9 + tw, y + h - 5);
+  ) : (
+    gfx_set(0.16, 0.17, 0.2, 1);
+    w_rect(x, y, w, h, 1);
+    gfx_set(0.24, 0.52, 0.78, g_drag == id ? 0.95 : hot ? 0.8 : 0.6);
+    w_rect(x, y, w * t, h, 1);
+    gfx_set(1, 1, 1, 0.92);
+    gfx_measurestr(txt, tw, th);  tw /= g_s;  th /= g_s;
+    g_tx = x + w - tw - 7;  g_ty = floor(y + (h - th) * 0.5);
+    w_str(txt);
+  );
+  val;
+);
+
+function ui_button(x, y, w, h, s) local(tw, th, hot)
+(
+  hot = ui_hit(x, y, w, h);
+  hot ? gfx_set(0.23, 0.25, 0.29, 1) : gfx_set(0.16, 0.17, 0.2, 1);
+  w_rect(x, y, w, h, 1);
+  gfx_set(0.85, 0.87, 0.9, 1);
+  gfx_measurestr(s, tw, th);  tw /= g_s;  th /= g_s;
+  g_tx = floor(x + (w - tw) * 0.5);  g_ty = floor(y + (h - th) * 0.5);
+  w_str(s);
+  g_click && hot;
+);
+
+// drag crossover i to frequency f, clamped between its neighbours
+function ui_setxo(i, f) local(lo, hi)
+(
+  lo = i > 0 ? g_xo(i - 1) * 1.05 : 20;
+  hi = i < g_nb - 2 ? g_xo(i + 1) / 1.05 : min(20000, srate * 0.45);
+  setsl(XOS + i, floor(max(lo, min(hi, f)) * 10 + 0.5) / 10);
+);
+
+// vertical crossover box between scopes: low at the bottom, 20 Hz - 20 kHz log
+function ui_xov(i, x, y, w, h) local(t, py, hot, f)
+(
+  hot = ui_hit(x - 4, y, w + 8, h);
+  g_click && hot ? g_drag = 100 + i;
+  g_drag == 100 + i ? (
+    t = max(0, min(1, (y + h - g_my) / h));
+    ui_setxo(i, 20 * 1000 ^ t);
+  );
+  gfx_set(0.13, 0.14, 0.17, 1);
+  w_rect(x, y, w, h, 1);
+  gfx_set(1, 1, 1, 0.08);                         // 100 Hz, 1 kHz, 10 kHz
+  f = 100;
+  loop(3,
+    py = y + h - log(f / 20) / log(1000) * h;
+    w_line(x + 2, py, x + w - 3, py);
+    f *= 10;
+  );
+  py = y + h - log(g_xo(i) / 20) / log(1000) * h;
+  gfx_set(1, 1, 1, g_drag == 100 + i ? 1 : hot ? 0.9 : 0.7);
+  w_rect(x - 2, py - 3, w + 4, 6, 1);
+);
+
+// horizontal crossover strip: band colors + a knob per crossover
+function ui_xoh(x, y, w, h) local(i, px, lx, t, best, bd, d, f, tw, th)
+(
+  // band segments
+  lx = x;
+  i = 0;
+  loop(g_nb,
+    px = i < g_nb - 1 ? x + log(g_xo(i) / 20) / log(1000) * w : x + w;
+    g_setcol(i);  gfx_a = 0.35;
+    w_rect(lx, y, max(px - lx, 1), h, 1);
+    lx = px;
+    i += 1;
+  );
+  // pick the nearest knob on click
+  g_click && ui_hit(x - 6, y, w + 12, h) ? (
+    best = -1;  bd = 12;  i = 0;
+    loop(g_nb - 1,
+      d = abs(g_mx - (x + log(g_xo(i) / 20) / log(1000) * w));
+      d < bd ? ( bd = d; best = i; );
+      i += 1;
+    );
+    best >= 0 ? g_drag = 100 + best;
+  );
+  g_drag >= 100 && g_drag < 100 + MAXB ? (
+    t = max(0, min(1, (g_mx - x) / w));
+    ui_setxo(g_drag - 100, 20 * 1000 ^ t);
+  );
+  // knobs
+  i = 0;
+  loop(g_nb - 1,
+    px = x + log(g_xo(i) / 20) / log(1000) * w;
+    gfx_set(1, 1, 1, g_drag == 100 + i ? 1 : 0.75);
+    w_rect(px - 2, y - 3, 5, h + 6, 1);
+    i += 1;
+  );
+  // ticks: log scale, every step of each decade from 20 Hz to 20 kHz
+  gfx_setfont(2);
+  gfx_set(1, 1, 1, 0.22);
+  d = 10;
+  loop(4,
+    i = 1;
+    loop(9,
+      f = d * i;
+      f >= 20 && f <= 20000 ? ( px = x + log(f / 20) / log(1000) * w;  w_line(px, y + h + 3, px, y + h + 5); );
+      i += 1;
+    );
+    d *= 10;
+  );
+  gfx_set(1, 1, 1, 0.55);
+  f = 100;
+  loop(3,
+    px = x + log(f / 20) / log(1000) * w;
+    w_line(px, y + h + 3, px, y + h + 8);
+    f == 100 ? #g_tk = "100" : f == 1000 ? #g_tk = "1k" : #g_tk = "10k";
+    gfx_measurestr(#g_tk, tw, th);  tw /= g_s;  th /= g_s;
+    g_tx = px - tw * 0.5;  g_ty = y + h + 10;
+    w_str(#g_tk);
+    f *= 10;
+  );
+  gfx_setfont(1);
+);
+
+// ---- key presets (as a pianist sees the keyboard) ----
+// The tonic sits in octave 3, and the low end is what the left hand covers
+// from there. One crossover per octave, alternating flat 2 and 4th. The splits
+// sit on notes that common music rarely holds, so they bias the measurement as
+// little as possible: the bands are for reading color (thirds) and harmony in
+// each octave. In C (tonic C3):
+//   crossover 1 = 1 octave up,  flat 2      -> Db4   277 Hz
+//   crossover 2 = 2 octaves up, 4th (11th)  -> F5    698 Hz
+//   crossover 3 = 3 octaves up, flat 2      -> Db6  1109 Hz   (4 and 5 bands)
+//   crossover 4 = 4 octaves up, 4th (11th)  -> F7   2794 Hz   (5 bands)
+function keynote(k, j)
+(
+  48 + k + (j == 0 ? 13 : j == 1 ? 29 : j == 2 ? 37 : 53);
+);
+function keyxo(k, j) ( 440 * 2 ^ ((keynote(k, j) - 69) / 12); );
+// which key the crossovers in use match, or -1
+function g_whichkey() local(k, i, ok, r)
+(
+  r = -1;  k = 0;
+  loop(12,
+    ok = 1;  i = 0;
+    loop(g_nb - 1, abs(g_xo(i) - keyxo(k, i)) >= 0.2 ? ok = 0;  i += 1; );
+    ok ? r = k;
+    k += 1;
+  );
+  r;
+);
+// the number of bands stays as it is
+function ui_setkey(k) local(i)
+(
+  i = 0;
+  loop(MAXB - 1, setsl(XOS + i, floor(keyxo(k, i) * 10 + 0.5) / 10);  i += 1; );
+);
+// band count: + adds a crossover on top, - removes the top one. The lower
+// crossovers never move. In a key, the new one follows the key; if they were
+// moved by hand, it goes 16 semitones above the last one.
+function ui_setbands(n) local(k, f)
+(
+  n = max(3, min(MAXB, n));
+  n != g_nb ? (
+    n > g_nb ? (
+      k = g_whichkey();
+      k >= 0 ? ui_setkey(k) : (
+        f = min(g_xo(g_nb - 2) * 2 ^ (16 / 12), min(20000, srate * 0.45));
+        setsl(XOS + g_nb - 1, floor(f * 10 + 0.5) / 10);
+      );
+    );
+    setsl(1, n);  g_nb = n;
+  );
+);
+
+// ---- energy map ----
+// add the new samples of band bi to its direction histogram
+function g_hadd(bi) local(j, idx, fx, fy, m, sd, e, p, bin, hs)
+(
+  hs = max(1, ceil(g_cnt / 1200));
+  j = 0;
+  loop(floor(g_cnt / hs),
+    idx = g_w - g_cnt + j;  idx < 0 ? idx += N;
+    fx = bufx[bi*N + idx];
+    fy = bufy[bi*N + idx];
+    m = fx + fy;  sd = fy - fx;
+    e = m*m + sd*sd;
+    e > 0 ? (
+      // direction doubled: M = 0, R = 90, S = 180, L = 270 degrees (clockwise from top)
+      p = 2 * atan2(sd, m);
+      p < 0 ? p += 2 * $pi;
+      bin = floor(p / (2 * $pi) * NBIN + 0.5);     // nearest bin centre
+      bin >= NBIN ? bin = 0;
+      hist[bi*NBIN + bin] += e;
+    );
+    j += hs;
+  );
+);
+function g_hmax(bi) local(i, m)
+(
+  m = 0;  i = 0;
+  loop(NBIN, m = max(m, hist[bi*NBIN + i]);  i += 1; );
+  m;
+);
+// draw band bi's distribution, opaque, into the current gfx_dest
+// light angular smoothing (1-2-3-2-1 over 5 bins, about +/- 8 degrees):
+// takes the needles off without rounding the shape into a circle
+function g_hdraw(bi, cx, cy, rr, hm) local(i, v, r, a, x0, y0, x1, y1, o)
+(
+  hm > 0 ? (
+    o = bi*NBIN;
+    i = 0;
+    loop(NBIN + 1,
+      v = (    hist[o + (i + NBIN - 2) % NBIN] + 2 * hist[o + (i + NBIN - 1) % NBIN]
+         + 3 * hist[o + i % NBIN]
+         + 2 * hist[o + (i + 1) % NBIN]        +     hist[o + (i + 2) % NBIN]) / 9;
+      r = max(0, 1 + 10 * log10(v / hm + 0.000000000001) / EMR) * rr;
+      a = i / NBIN * 2 * $pi;
+      x1 = cx + sin(a) * r;  y1 = cy - cos(a) * r;
+      i > 0 ? gfx_triangle(cx, cy, x0, y0, x1, y1);
+      x0 = x1;  y0 = y1;
+      i += 1;
+    );
+  );
+);
+
+wpos = 0;  dpos = 0;
+rp = 0;  lastsz = -1;  lastosz = -1;  lasteosz = -1;  last_t = 0;
+p_nb = -1;  p_src = -1;  p_test = -1;  p_steep = -1;
+g_drag = 0;  g_mbp = 0;  g_edit = 0;  g_commit = 0;  g_lct = 0;  g_lcid = 0;
+memset(hist, 0, MAXB*NBIN);
+need_recalc = 1;
+kd_st = 0;  kd_cmd = 0;  kd_ans = 0;
+ext_noinit = 1;              // keep running when playback starts (@init only on load)
+k_sr = srate;
+
+gfx_ext_retina = 1;           // ask REAPER for full resolution on Retina displays
+gfx_clear = 20 + 22*256 + 26*65536;
+
+@slider
+recalc();
+
+@block
+srate != k_sr ? ( k_sr = srate;  need_recalc = 1;  kd_st == 1 ? kd_cmd = 1; );
+need_recalc ? ( need_recalc = 0;  recalc(); );
+kd_run();
+
+@sample
+// ---- key detection: decimate the mono sum into the ring ----
+kd_st == 1 ? (
+  kd_v = kf4.kd_lp(kf3.kd_lp(kf2.kd_lp(kf1.kd_lp((spl0 + spl1) * 0.5))));
+  kd_c += 1;
+  kd_c >= kd_dec ? (
+    kd_c = 0;
+    kring[kd_w] = kd_v;  kd_w += 1;  kd_w >= KFN ? kd_w = 0;
+    kd_a += kd_v * kd_v;
+    kd_n += 1;
+    kd_n >= KHOP ? ( kd_n = 0;  kd_e = kd_a / KHOP;  kd_a = 0;  kd_pend = 1; );
+  );
+);
+
+// ---- pick the pair to analyse (output audio is never touched) ----
+testsig == 0 ? (
+  src == 0 ? (
+    xin = spl0;  yin = spl1;
+  ) : (
+    xin = (spl0 + spl1) * 0.5;  yin = (spl2 + spl3) * 0.5;
+  );
+) : (
+  nz = rand(2) - 1;
+  testsig == 1 ? ( xin = nz; yin =  nz; ) :
+  testsig == 2 ? ( xin = nz; yin = -nz; ) :
+  testsig == 3 ? ( xin = nz; yin = rand(2) - 1; ) : (
+    dly[dpos] = nz;
+    rd = dpos - dsamp;  rd < 0 ? rd += DLYN;
+    xin = nz;  yin = dly[rd];
+    dpos += 1;  dpos >= DLYN ? dpos = 0;
+  );
+  xin *= 0.25;  yin *= 0.25;
+);
+
+// ---- matched crossover bank + per-band averages + ring write ----
+b = 0;
+loop(nb,
+  s = fst + b*16;
+  fx = xin;  fy = yin;
+  b > 0 ? (                       // high-pass at the band's lower crossover
+    c = hpc + (b - 1)*5;
+    fx = bq(fx, c, s);      fy = bq(fy, c, s + 2);
+    steep ? ( fx = bq(fx, c, s + 4);  fy = bq(fy, c, s + 6); );
+  );
+  b < nb - 1 ? (                  // low-pass at the band's upper crossover
+    c = lpc + b*5;
+    fx = bq(fx, c, s + 8);  fy = bq(fy, c, s + 10);
+    steep ? ( fx = bq(fx, c, s + 12);  fy = bq(fy, c, s + 14); );
+  );
+
+  axy[b]  += ca * (fx*fy - axy[b]);
+  axx[b]  += ca * (fx*fx - axx[b]);
+  ayy[b]  += ca * (fy*fy - ayy[b]);
+  alev[b] += cl * ((fx*fx + fy*fy) * 0.5 - alev[b]);
+
+  bufx[b*N + wpos] = fx;
+  bufy[b*N + wpos] = fy;
+  b += 1;
+);
+wpos += 1;  wpos >= N ? wpos = 0;
+
+@gfx 980 780
+// ---- frame timing: persistence is time-based, not frame-based ----
+g_now = time_precise();
+g_dt = last_t > 0 ? g_now - last_t : 1/30;
+last_t = g_now;
+g_dt > 0.25 ? g_dt = 0.25;
+g_mul = (persist / 100) ^ (g_dt * 30);
+g_zoom = 10 ^ (zoom_db / 20);
+
+g_s  = max(1, gfx_ext_retina);
+g_vw = gfx_w / g_s;   g_vh = gfx_h / g_s;     // window size in points
+g_mx = mouse_x / g_s;  g_my = mouse_y / g_s;
+gfx_setfont(1, "Arial", 13 * g_s);
+gfx_setfont(2, "Arial", 11 * g_s);
+gfx_setfont(1);
+
+// ---- mouse + keyboard ----
+g_mb = mouse_cap & 1;
+g_click = g_mb && !g_mbp;
+g_mbp = g_mb;
+!g_mb ? g_drag = 0;
+g_commit = 0;
+
+// typing into a value bar (double-click to start)
+g_edit ? (
+  loop(16,
+    g_c = g_edit ? gfx_getchar() : 0;
+    g_c > 0 ? (
+    g_c == 13 ? (                                // Enter: apply
+      g_ev = g_parse(#g_ebuf);
+      g_pok ? ( g_commit = g_edit;  g_commitv = g_ev; );
+      g_edit = 0;
+    ) : g_c == 27 ? (                            // Esc: cancel
+      g_edit = 0;
+    ) : g_c == 8 ? (                             // Backspace
+      g_efresh ? ( #g_ebuf = "";  g_efresh = 0; ) :
+      strlen(#g_ebuf) > 0 ? str_delsub(#g_ebuf, strlen(#g_ebuf) - 1, 1);
+    ) : (g_c >= '0' && g_c <= '9') || g_c == '.' || g_c == '-' ? (
+      g_efresh ? ( #g_ebuf = "";  g_efresh = 0; );
+      #g_ch = " ";  str_setchar(#g_ch, 0, g_c);
+      strlen(#g_ebuf) < 10 ? strcat(#g_ebuf, #g_ch);
+    );
+    );
+  );
+);
+
+g_nb  = max(3, min(MAXB, floor(nbands + 0.5)));
+g_pad = 12;
+src ? ( #g_lch = "A";  #g_rch = "B"; ) : ( #g_lch = "L";  #g_rch = "R"; );
+
+// band colors from the geometric centre of each band
+g_b = 0;
+loop(g_nb,
+  g_f = g_b == 0 ? min(g_xo(0) * 0.5, 75) :     // the lowest band always stays red
+        g_b == g_nb - 1 ? g_xo(g_nb - 2) * 2 :
+        sqrt(g_xo(g_b - 1) * g_xo(g_b));
+  colfor(g_f, gcol + g_b*3);
+  g_b += 1;
+);
+
+// ---- snapshot the write index ONCE, then only read ----
+g_w = wpos;
+g_cnt = g_w - rp;  g_cnt < 0 ? g_cnt += N;
+rp = g_w;
+g_step = max(1, ceil(g_cnt / 2500));
+g_npts = floor(g_cnt / g_step);
+
+// =================== CONTROLS ===================
+// Reading order = parameter order: left to right, then top to bottom.
+g_rh = 22;  g_gap = 6;
+g_y = 10;
+
+// top-left: Bands stepper
+ui_label(g_pad, g_y, g_rh, "Bands");
+g_x = g_pad + 46;
+ui_button(g_x, g_y, 22, g_rh, "-") ? ui_setbands(g_nb - 1);
+gfx_set(0.16, 0.17, 0.2, 1);  w_rect(g_x + 23, g_y, 30, g_rh, 1);
+sprintf(#g_t, "%d", g_nb);
+gfx_set(1, 1, 1, 1);
+gfx_measurestr(#g_t, g_tw, g_th);  g_tw /= g_s;  g_th /= g_s;
+g_tx = g_x + 23 + (30 - g_tw) * 0.5;  g_ty = g_y + (g_rh - g_th) * 0.5;
+w_str(#g_t);
+ui_button(g_x + 54, g_y, 22, g_rh, "+") ? ui_setbands(g_nb + 1);
+// ---- Detect key: button, progress and the two most likely tonics ----
+g_dx = g_x + 90;
+g_t30 = kd_st == 1 && kd_sec < KFIRST;
+kd_st == 1 ? sprintf(#g_dk, kd_sec <= 0 ? "Play the song" : g_t30 ? "Listening %d / %d s" : "Refining %d / %d s", kd_sec, g_t30 ? KFIRST : KLAST) :
+             strcpy(#g_dk, "Detect key");
+ui_button(g_dx, g_y, 126, g_rh, #g_dk) ? kd_cmd = kd_st == 1 ? 2 : 1;
+kd_st == 1 ? (                                 // progress line under the button
+  gfx_set(0.24, 0.52, 0.78, 1);
+  w_rect(g_dx, g_y + g_rh - 2, 126 * min(1, kd_sec / (g_t30 ? KFIRST : KLAST)), 2, 1);
+);
+g_dend = g_dx + 126;
+kd_ans ? (
+  kd_clear ? (
+    g_i = 0;
+    loop(2,
+      g_kk = g_i ? kd_k2 : kd_k1;
+      g_bx = g_dend + 6;
+      strcpy(#g_kn, 40 + g_kk);                // "E" = major, "Em" = minor
+      (g_i ? kd_m2 : kd_m1) ? strcat(#g_kn, "m");
+      ui_button(g_bx, g_y, 40, g_rh, #g_kn) ? ui_setkey(g_kk);
+      g_whichkey() == g_kk ? (                 // the one in use
+        gfx_set(0.24, 0.52, 0.78, 1);  w_rect(g_bx, g_y, 40, g_rh, 1);
+        gfx_set(1, 1, 1, 1);
+        gfx_measurestr(#g_kn, g_tw, g_th);  g_tw /= g_s;  g_th /= g_s;
+        g_tx = floor(g_bx + (40 - g_tw) * 0.5);  g_ty = floor(g_y + (g_rh - g_th) * 0.5);
+        w_str(#g_kn);
+      );
+      g_dend = g_bx + 40;
+      g_i += 1;
+    );
+    strcpy(#g_dk, kd_gap >= 0.1 ? "likely" : kd_gap >= 0.05 ? "fair" : "unsure");
+  ) : strcpy(#g_dk, "No clear key");
+  ui_label(g_dend + 8, g_y, g_rh, #g_dk);
+  gfx_measurestr(#g_dk, g_tw, g_th);  g_tw /= g_s;
+  g_dend += 8 + g_tw;
+);
+
+// controls step aside when the window is too short for them and the scopes
+g_show = panel && g_vh >= 480;
+!g_show ? g_edit = 0;
+g_pw = panel && !g_show ? 170 : 110;           // width of the Hide controls button
+
+// top-right: status (with what the active test signal should show)
+testsig == 1 ? #g_ts = "TEST mono: expect +1, vertical line" :
+testsig == 2 ? #g_ts = "TEST flip: expect -1, horizontal line" :
+testsig == 3 ? #g_ts = "TEST decorrelated: expect about 0" :
+testsig == 4 ? #g_ts = "TEST comb 1 ms: -1 at 500/1.5k/2.5k, +1 at 1k/2k/3k" :
+               #g_ts = "";
+sprintf(#g_h, "%s%s%s  |  avg %d ms  |  %s  |  %s",
+  #g_ts, testsig ? "  |  " : "",
+  src ? "A (1/2) vs B (3/4)" : "L vs R",
+  avg_ms,
+  steep ? "24 dB/oct" : "12 dB/oct",
+  layout == 0 ? "Grid" : layout == 1 ? "Overlay" : "Energy map");
+gfx_measurestr(#g_h, g_tw, g_th);  g_tw /= g_s;  g_th /= g_s;
+g_lim = g_dend + 12 + g_pw + 14;       // the status can start here at the earliest
+g_vw - g_pad - g_tw < g_lim ? (                // too wide: keep only the essential part
+  testsig ? strcpy(#g_h, #g_ts) : strcpy(#g_h, src ? "A vs B" : "L vs R");
+  gfx_measurestr(#g_h, g_tw, g_th);  g_tw /= g_s;  g_th /= g_s;
+);
+g_stx = max(g_lim, g_vw - g_pad - g_tw);
+testsig ? gfx_set(1, 0.8, 0.3, 1) : gfx_set(0.85, 0.87, 0.9, 1);
+g_tx = g_stx;  g_ty = g_y + (g_rh - g_th) * 0.5;
+w_str(#g_h);
+
+// Hide controls: just before the status
+ui_button(g_stx - 14 - g_pw, g_y, g_pw, g_rh,
+  !panel ? "Show controls" : g_show ? "Hide controls" : "Controls: window too short") ? setsl(14, panel ? 0 : 1);
+
+g_y += g_rh + 10;
+
+g_show ? (
+  g_cw = floor((g_vw - g_pad * 3) / 2);
+  g_lw = 118;                                  // label column
+  g_ww = g_cw - g_lw;                          // widget width
+  g_xl = g_pad;
+  g_xr = g_pad * 2 + g_cw;
+
+  // Key presets: crossovers on the key's flat 2 / 4th / flat 2 / 4th
+  ui_label(g_xl, g_y, g_rh, "Key preset");
+  g_k = g_whichkey();
+  g_v = ui_seg(g_xl + g_lw, g_y, g_vw - g_pad - g_xl - g_lw, g_rh, g_k, 12, 40);
+  g_v != g_k ? ui_setkey(g_v);
+  g_y += g_rh + g_gap;
+
+  // Band slope | Correlation avg
+  ui_label(g_xl, g_y, g_rh, "Band slope");
+  g_v = ui_seg(g_xl + g_lw, g_y, g_ww, g_rh, steep, 2, 10);  setsl(2, g_v);
+  ui_label(g_xr, g_y, g_rh, "Correlation avg");
+  sprintf(#g_t, "%d ms", avg_ms);
+  g_v = ui_slider(1, g_xr + g_lw, g_y, g_ww, g_rh, avg_ms, 20, 1000, 1, #g_t);
+  g_drag == 1 || g_commit == 1 ? setsl(3, floor(g_v + 0.5));
+  g_y += g_rh + g_gap;
+
+  // Source | Persistence
+  ui_label(g_xl, g_y, g_rh, "Source");
+  g_v = ui_seg(g_xl + g_lw, g_y, g_ww, g_rh, src, 2, 12);  setsl(4, g_v);
+  ui_label(g_xr, g_y, g_rh, "Persistence");
+  sprintf(#g_t, "%d %%", persist);
+  g_v = ui_slider(2, g_xr + g_lw, g_y, g_ww, g_rh, persist, 0, 99, 0, #g_t);
+  g_drag == 2 || g_commit == 2 ? setsl(5, floor(g_v + 0.5));
+  g_y += g_rh + g_gap;
+
+  // Draw | Normalize each band
+  ui_label(g_xl, g_y, g_rh, "Draw");
+  g_v = ui_seg(g_xl + g_lw, g_y, g_ww, g_rh, drawmode, 2, 14);  setsl(6, g_v);
+  ui_label(g_xr, g_y, g_rh, "Normalize bands");
+  g_v = ui_seg(g_xr + g_lw, g_y, g_ww, g_rh, autoscale, 2, 16);  setsl(7, g_v);
+  g_y += g_rh + g_gap;
+
+  // Scope zoom | Overlay opacity
+  ui_label(g_xl, g_y, g_rh, "Scope zoom");
+  sprintf(#g_t, "%.1f dB", zoom_db);
+  g_v = ui_slider(3, g_xl + g_lw, g_y, g_ww, g_rh, zoom_db, -24, 24, 0, #g_t);
+  g_drag == 3 || g_commit == 3 ? setsl(8, floor(g_v * 10 + 0.5) / 10);
+  ui_label(g_xr, g_y, g_rh, "Overlay opacity");
+  sprintf(#g_t, "%d %%", ov_alpha);
+  g_v = ui_slider(4, g_xr + g_lw, g_y, g_ww, g_rh, ov_alpha, 5, 100, 0, #g_t);
+  g_drag == 4 || g_commit == 4 ? setsl(9, floor(g_v + 0.5));
+  g_y += g_rh + g_gap;
+
+  // Overlay blend
+  ui_label(g_xl, g_y, g_rh, "Overlay blend");
+  g_v = ui_seg(g_xl + g_lw, g_y, g_ww, g_rh, ov_blend, 2, 23);  setsl(10, g_v);
+  g_y += g_rh + g_gap;
+
+  // Layout | Colors
+  ui_label(g_xl, g_y, g_rh, "Layout");
+  g_v = ui_seg(g_xl + g_lw, g_y, g_ww, g_rh, layout, 3, 18);  setsl(11, g_v);
+  ui_label(g_xr, g_y, g_rh, "Colors");
+  g_v = ui_seg(g_xr + g_lw, g_y, g_ww, g_rh, colmode, 2, 21);  setsl(12, g_v);
+  g_y += g_rh + g_gap;
+
+  // Test signal (last) | band slope explanation (bottom right)
+  ui_label(g_xl, g_y, g_rh, "Test signal");
+  g_v = ui_seg(g_xl + g_lw, g_y, g_ww, g_rh, testsig, 5, 25);  setsl(13, g_v);
+  gfx_setfont(2);
+  g_tx = g_xr;  g_ty = g_y - 1;
+  gfx_set(1, 1, 1, steep ? 0.4 : 0.85);
+  w_str("12 dB/oct: gentle split. Bands overlap, so each scope also shows");
+  g_tx = g_xr;  g_ty += 12;
+  w_str("  some of its neighbours near the crossover.");
+  g_tx = g_xr;  g_ty += 14;
+  gfx_set(1, 1, 1, steep ? 0.85 : 0.4);
+  w_str("24 dB/oct (Linkwitz-Riley): tighter, cleaner band isolation; a bit more CPU.");
+  g_tx = g_xr;  g_ty += 14;
+  gfx_set(1, 1, 1, 0.4);
+  w_str("Either way L and R get identical filters, so every reading stays true.");
+  gfx_setfont(1);
+  g_y += 60;
+);
+
+// separator
+gfx_set(1, 1, 1, 0.07);
+w_line(0, g_y, g_vw, g_y);
+g_ay = g_y + g_pad;
+g_aw = g_vw - g_pad * 2;
+g_ah = g_vh - g_ay - g_pad;
+g_barh = 34;
+
+layout == 0 ? (
+  // =================== GRID ===================
+  // pick the rows x cols split that gives the biggest scopes; each cell
+  // carries a gutter on its right for the crossover box.
+  // Lowest band bottom-left, reading left to right, then upward.
+  g_gut = 30;
+  g_best = 0;  g_r = 1;  g_rows = 1;  g_cols = g_nb;
+  loop(g_nb,
+    g_c = ceil(g_nb / g_r);
+    g_tsz = min(floor(g_aw / g_c) - g_gut, floor((g_ah - g_pad * (g_r - 1)) / g_r) - g_barh);
+    g_tsz > g_best ? ( g_best = g_tsz;  g_rows = g_r;  g_cols = g_c; );
+    g_r += 1;
+  );
+  g_sz = max(40, floor(g_best));
+  g_half = floor(g_sz * g_s) * 0.5;
+  g_cellw = g_sz + g_gut;
+  g_gx = g_pad + floor((g_aw - g_cols * g_cellw + g_gut) * 0.5);
+
+  g_bz = floor(g_sz * g_s);                    // buffer size in pixels
+  g_bz != lastsz ? (
+    g_i = 0;
+    loop(MAXB,
+      gfx_setimgdim(g_i, g_bz, g_bz);
+      gfx_dest = g_i;  gfx_mode = 0;
+      gfx_set(0, 0, 0, 1);
+      gfx_rect(0, 0, g_bz, g_bz);
+      g_i += 1;
+    );
+    gfx_dest = -1;
+    lastsz = g_bz;
+  );
+
+  g_b = 0;
+  loop(g_nb,
+    g_rowb = floor(g_b / g_cols);                 // 0 = bottom row
+    g_col = g_b - g_rowb * g_cols;
+    g_sx = g_gx + g_col * g_cellw;
+    g_y0 = g_ay + (g_rows - 1 - g_rowb) * (g_sz + g_barh + g_pad);
+
+    // offscreen: phosphor fade, then add new samples
+    gfx_dest = g_b;
+    gfx_mode = 0;  gfx_a = 1;
+    gfx_muladdrect(0, 0, g_bz, g_bz, g_mul, g_mul, g_mul);
+    gfx_mode = 1;                                 // additive: overlaps glow
+    g_setcol(g_b);
+    gfx_a = drawmode ? 0.5 : 0.35;
+    g_plot(g_b, g_half, g_scale(g_b) * g_half * 0.70710678, (g_sz > 320 ? 2 : 1) * g_s);
+
+    // composite
+    gfx_dest = -1;
+    gfx_mode = 0;  gfx_a = 1;
+    gfx_blit(g_b, 1, 0, 0, 0, g_bz, g_bz, floor(g_sx * g_s), floor(g_y0 * g_s), g_bz, g_bz);
+    g_guides(g_sx, g_y0, g_sz);
+
+    // band range, in the band's color, bottom-left
+    g_label(g_b);
+    g_setcol(g_b);  gfx_a = 0.95;
+    gfx_measurestr(#g_lbl, g_tw, g_th);  g_tw /= g_s;  g_th /= g_s;
+    g_tx = g_sx + 6;  g_ty = g_y0 + g_sz - g_th - 4;
+    w_str(#g_lbl);
+
+    g_bar(g_b, g_sx, g_y0 + g_sz + 7, g_sz, 1);
+
+    // crossover box to the right: the split between this band and the next
+    g_b < g_nb - 1 ? ui_xov(g_b, g_sx + g_sz + 10, g_y0, 10, g_sz);
+    g_b += 1;
+  );
+) : (
+  // =============== OVERLAY / ENERGY MAP ===============
+  // one big chart on the left; legend, bars and crossover strip on the right
+  g_panw = 270;
+  g_osz = max(60, floor(min(g_ah, g_aw - g_pad - g_panw)));
+  g_ohalf = g_osz * 0.5;
+  g_obz = floor(g_osz * g_s);                  // buffer size in pixels
+  g_ox = g_pad;
+  g_oy = g_ay;
+  g_cx = g_ox + g_ohalf;  g_cy = g_oy + g_ohalf;
+
+  layout == 1 ? (
+    // ---- overlay Lissajous, into its own phosphor buffer ----
+    lastosz != g_obz ? (
+      gfx_setimgdim(MAXB, g_obz, g_obz);
+      gfx_dest = MAXB;  gfx_mode = 0;
+      gfx_set(0, 0, 0, 1);
+      gfx_rect(0, 0, g_obz, g_obz);
+      gfx_dest = -1;
+      lastosz = g_obz;
+    );
+    gfx_dest = MAXB;
+    gfx_mode = 0;  gfx_a = 1;
+    gfx_muladdrect(0, 0, g_obz, g_obz, g_mul, g_mul, g_mul);
+    g_b = 0;
+    loop(g_nb,
+      gfx_mode = ov_blend ? 0 : 1;               // 0 = normal alpha, 1 = additive
+      g_setcol(g_b);
+      gfx_a = ov_alpha / 100;
+      g_plot(g_b, g_obz * 0.5, g_scale(g_b) * g_obz * 0.5 * 0.70710678, (g_osz > 320 ? 2 : 1) * g_s);
+      g_b += 1;
+    );
+    gfx_dest = -1;
+    gfx_mode = 0;  gfx_a = 1;
+    gfx_blit(MAXB, 1, 0, 0, 0, g_obz, g_obz, floor(g_ox * g_s), floor(g_oy * g_s), g_obz, g_obz);
+    g_guides(g_ox, g_oy, g_osz);
+  ) : (
+    // ---- energy map (HOFA-style polar energy distribution) ----
+    // Histograms decay with the Correlation avg time, then take the new samples.
+    g_hd = exp(-g_dt / max(0.05, avg_ms / 1000));
+    g_b = 0;
+    loop(g_nb,
+      g_i = 0;
+      loop(NBIN, hist[g_b*NBIN + g_i] *= g_hd;  g_i += 1; );
+      g_hadd(g_b);
+      g_b += 1;
+    );
+    g_gmax = 0;  g_b = 0;
+    loop(g_nb, g_gmax = max(g_gmax, g_hmax(g_b));  g_b += 1; );
+
+    // shapes are mixed in a buffer of at most 500 px, so Retina costs no extra CPU
+    g_ez = min(g_obz, 500);
+    lasteosz != g_ez ? (
+      gfx_setimgdim(MAXB + 1, g_ez, g_ez);  gfx_setimgdim(MAXB + 2, g_ez, g_ez);
+      lasteosz = g_ez;
+    );
+    g_rr = g_ohalf * 0.9;
+
+    gfx_dest = MAXB + 2;  gfx_mode = 0;
+    gfx_set(0, 0, 0, 1);
+    gfx_rect(0, 0, g_ez, g_ez);
+    // each band: opaque shape in a scratch buffer, then blended on with the
+    // overlay opacity (additive, so overlapping bands mix without seams)
+    g_b = 0;
+    loop(g_nb,
+      gfx_dest = MAXB + 1;
+      gfx_mode = 0;
+      gfx_set(0, 0, 0, 1);
+      gfx_rect(0, 0, g_ez, g_ez);
+      g_setcol(g_b);  gfx_a = 1;
+      g_hdraw(g_b, g_ez * 0.5, g_ez * 0.5, g_ez * 0.45, autoscale ? g_hmax(g_b) : g_gmax);
+      gfx_dest = MAXB + 2;
+      gfx_mode = 1;  gfx_a = ov_alpha / 100;
+      gfx_blit(MAXB + 1, 1, 0, 0, 0, g_ez, g_ez, 0, 0, g_ez, g_ez);
+      g_b += 1;
+    );
+    gfx_dest = -1;  gfx_mode = 0;  gfx_a = 1;
+    gfx_blit(MAXB + 2, 1, 0, 0, 0, g_ez, g_ez, floor(g_ox * g_s), floor(g_oy * g_s), g_obz, g_obz);
+
+    // rings, axes, labels: M top / S bottom / L left / R right
+    gfx_set(1, 1, 1, 0.22);
+    w_circ(g_cx, g_cy, g_rr, 0, 1);
+    gfx_set(1, 1, 1, 0.1);
+    w_circ(g_cx, g_cy, g_rr * 0.66, 0, 1);
+    w_circ(g_cx, g_cy, g_rr * 0.33, 0, 1);
+    gfx_set(1, 1, 1, 0.13);
+    w_line(g_cx - g_rr, g_cy, g_cx + g_rr, g_cy);
+    w_line(g_cx, g_cy - g_rr, g_cx, g_cy + g_rr);
+    gfx_set(1, 1, 1, 0.25);
+    w_rect(g_ox, g_oy, g_osz, g_osz, 0);
+    gfx_set(1, 1, 1, 0.7);
+    gfx_measurestr("M", g_tw, g_th);  g_tw /= g_s;  g_th /= g_s;
+    g_tx = g_cx - g_tw * 0.5;  g_ty = g_oy + 4;  w_str("M");
+    gfx_measurestr("S", g_tw, g_th);  g_tw /= g_s;  g_th /= g_s;
+    g_tx = g_cx - g_tw * 0.5;  g_ty = g_oy + g_osz - g_th - 4;  w_str("S");
+    g_tx = g_ox + 6;  g_ty = g_cy - g_th * 0.5;  w_str(#g_lch);
+    gfx_measurestr(#g_rch, g_tw, g_th);  g_tw /= g_s;  g_th /= g_s;
+    g_tx = g_ox + g_osz - g_tw - 6;  g_ty = g_cy - g_th * 0.5;  w_str(#g_rch);
+
+    // "+" per band: energy-weighted centre of its shape
+    //   x = (R^2 - L^2) / (L^2 + R^2),  y = 2LR / (L^2 + R^2)
+    g_b = 0;
+    loop(g_nb,
+      g_e = axx[g_b] + ayy[g_b];
+      g_e > 0.00000000000001 ? (
+        g_px = g_cx + (ayy[g_b] - axx[g_b]) / g_e * g_rr;
+        g_py = g_cy - 2 * axy[g_b] / g_e * g_rr;
+        gfx_set(0, 0, 0, 0.9);
+        w_rect(g_px - 9, g_py - 3, 19, 7, 1);
+        w_rect(g_px - 3, g_py - 9, 7, 19, 1);
+        g_setcol(g_b);  gfx_a = 1;
+        w_rect(g_px - 7, g_py - 1, 15, 3, 1);
+        w_rect(g_px - 1, g_py - 7, 3, 15, 1);
+      );
+      g_b += 1;
+    );
+  );
+
+  // ---- legend: highest band on top ----
+  g_lx0 = g_ox + g_osz + g_pad * 2;
+  g_lw  = g_vw - g_lx0 - g_pad;
+  g_rowh = max(28, min(46, floor((g_osz - 70) / g_nb)));
+  g_b = 0;
+  loop(g_nb,
+    g_ry = g_oy + (g_nb - 1 - g_b) * g_rowh;
+    g_setcol(g_b);  gfx_a = 1;
+    w_rect(g_lx0, g_ry + 3, 10, 10, 1);
+    g_label(g_b);
+    gfx_a = 0.95;
+    g_tx = g_lx0 + 16;  g_ty = g_ry + 1;
+    w_str(#g_lbl);
+    g_bar(g_b, g_lx0, g_ry + 19, g_lw, 0);
+    gfx_set(1, 1, 1, 0.95);
+    gfx_measurestr(#g_ct, g_tw, g_th);  g_tw /= g_s;  g_th /= g_s;
+    g_tx = g_lx0 + g_lw - g_tw;  g_ty = g_ry + 1;
+    w_str(#g_ct);
+    g_b += 1;
+  );
+
+  // shared -1 / 0 / +1 scale under the bars
+  gfx_set(1, 1, 1, 0.45);
+  g_sy = g_oy + g_nb * g_rowh;
+  g_tx = g_lx0;  g_ty = g_sy;  w_str("-1");
+  gfx_measurestr("0", g_tw, g_th);  g_tw /= g_s;  g_th /= g_s;
+  g_tx = g_lx0 + g_lw * 0.5 - g_tw * 0.5;  w_str("0");
+  gfx_measurestr("+1", g_tw, g_th);  g_tw /= g_s;  g_th /= g_s;
+  g_tx = g_lx0 + g_lw - g_tw;  w_str("+1");
+
+  // crossover strip
+  ui_label(g_lx0, g_sy + 22, 14, "Crossovers");
+  ui_xoh(g_lx0, g_sy + 42, g_lw, 16);
+);
