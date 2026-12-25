@@ -11,7 +11,7 @@ By Juanchis, It Sounds Human · [YouTube](https://www.youtube.com/@itsoundshuman
    ```
    https://github.com/itsoundshuman/ReaperScripts/raw/main/index.xml
    ```
-3. Go to **Extensions > ReaPack > Browse packages...**, find **Strip Silence** or **Multiband Lissajous + Correlation** and install it.
+3. Go to **Extensions > ReaPack > Browse packages...**, find **Strip Silence**, **Stereo Metering Tools** or **Multiband Lissajous + Correlation** and install it.
 4. Search for `It Sounds Human`: scripts are in the Action list, effects in the FX browser.
 
 To update, run **Extensions > ReaPack > Synchronize packages**.
@@ -28,6 +28,16 @@ Each action analyzes the selected items, tints the silences red and opens a revi
 | **Strip Silence - Shared & Ripple** | All selected items are silent together | Everything later moves earlier on all tracks, with markers, regions and track automation |
 
 By default it removes silences of 3 s or longer below -45 dB peak, and keeps 0.25 s on each side. The settings are at the top of `Silence Edit Core (No Load, Keep Here).lua`. ReaPack overwrites that file when it updates, so note any changes you make.
+
+## Stereo Metering Tools
+
+A script that analyzes the selected stereo item without playing it, and shows the whole song in one window that you can dock.
+
+- **Correlation:** the line is green from +0.3 to +0.8, orange from -0.8 to -0.3, and yellow everywhere else. The mono sum is drawn behind it.
+- **Mid over Side:** Mid goes up and Side goes down, on the same scale. The color is the frequency range with the most energy.
+- **Markers and regions:** your project's markers and regions are drawn on top.
+
+Click to move the edit cursor. Press A to analyze the selected item again and D to dock, or right-click for the menu.
 
 ## Multiband Lissajous + Correlation
 

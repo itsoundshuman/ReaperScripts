@@ -1,0 +1,582 @@
+// @description Stereo Metering Tools (It Sounds Human)
+// @author Juanchis
+// @version 0.1
+// @changelog
+//   Action:
+//   - Stereo Metering Tools: correlation and Mid over Side of the selected item, for the whole song at once.
+//
+//   First public version.
+// @links
+//   YouTube https://www.youtube.com/@itsoundshuman
+//   Instagram https://www.instagram.com/itsoundshuman
+// @about
+//   # Stereo Metering Tools
+//
+//   Analyzes the selected stereo item without playing it, and shows the whole song in one window that you can dock.
+//
+//   - **Correlation:** the line is green from +0.3 to +0.8, orange from -0.8 to -0.3, and yellow everywhere else. The mono sum is drawn behind it.
+//   - **Mid over Side:** Mid goes up and Side goes down, on the same scale. The color is the frequency range with the most energy.
+//   - **Markers and regions:** your project's markers and regions are drawn on top.
+//
+//   Click to move the edit cursor. Press A to analyze the selected item again and D to dock, or right-click for the menu.
+
+/*
+  HOW TO USE
+    1. Select a stereo audio item (the whole-song WAV).
+    2. Run this script from the Action List.
+    3. It analyses the item once, then shows both displays for the whole song.
+
+    Left click      move the edit cursor there (seeks while playing)
+    Right click     menu: analyse selected item / dock / close
+    A key           re-analyse the selected item
+    D key           dock / undock
+
+  Your project markers and regions are drawn above the displays automatically.
+*/
+
+//==================== SETTINGS ====================
+N_CYCLES = 10;      // correlation window = N_CYCLES / F_LOW
+F_LOW    = 45;      // Hz, lowest frequency that matters  ->  10 / 45 = 222 ms
+HOP      = 512;     // samples per analysis step (about 10.7 ms at 48 kHz)
+FFT_N    = 4096;    // FFT size for the strongest range (Display 4)
+GATE_DB  = -50;     // quieter than this (RMS, dBFS): no correlation plotted, no colour
+C_NEG    = -0.8;    // correlation line, same ranges as Multiband Lissajous:
+C_MID    = 0.3;     //   -1..C_NEG yellow, C_NEG..-C_MID orange, -C_MID..+C_MID yellow,
+C_POS    = 0.8;     //   +C_MID..C_POS green, C_POS..+1 yellow
+F_MIN    = 10;      // Hz, lowest frequency measured (Display 4)
+F_MAX    = 20000;   // Hz
+BUDGET   = 0.03;    // seconds of analysis per UI frame (keeps REAPER responsive)
+
+// Spectral-peaks colour stops (Hz, R, G, B 0-255), sampled from REAPER.
+// Same table as Multiband Lissajous.
+function setst(i, f, r, g, b) ( STOPS[i*4] = f; STOPS[i*4+1] = r; STOPS[i*4+2] = g; STOPS[i*4+3] = b; );
+function set_stops()
+(
+  setst( 0,     14.0,  95,  35, 255);
+  setst( 1,     19.2, 162,  36, 255);
+  setst( 2,     26.3, 239,  38, 255);
+  setst( 3,     36.1, 255,  37, 197);
+  setst( 4,     49.4, 255,  36, 126);
+  setst( 5,     67.8, 255,  36,  67);
+  setst( 6,     92.9, 255,  60,  41);
+  setst( 7,    127.4, 255, 122,  47);
+  setst( 8,    174.6, 255, 193,  57);
+  setst( 9,    239.3, 243, 255,  67);
+  setst(10,    328.1, 168, 255,  65);
+  setst(11,    449.7, 104, 255,  64);
+  setst(12,    616.5,  47, 255,  63);
+  setst(13,    845.1,  43, 255,  98);
+  setst(14,   1158.4,  42, 255, 158);
+  setst(15,   1588.0,  42, 255, 221);
+  setst(16,   2176.9,  38, 213, 255);
+  setst(17,   2984.2,  34, 144, 255);
+  setst(18,   4090.8,  32,  76, 255);
+  setst(19,   5607.7,  46,  34, 255);
+  setst(20,   7687.2, 112,  35, 255);
+  setst(21,  10537.8, 181,  36, 255);
+  NSTOPS = 22;
+);
+
+//==================== MEMORY MAP ====================
+FFTM  = 65536;          // complex FFT buffer, Mid + i*Side  (must not cross a 65536 boundary)
+HANN  = 65536 + 32768;
+BEDGE = 65536 + 40960;  // first FFT bin of each range
+STOPS = 65536 + 50000;
+BUF   = 131072;         // interleaved L/R audio chunk
+CHH   = 64;             // hops per chunk
+NBAND = 7;              // frequency ranges in Display 4
+R0    = 262144;         // per-hop result arrays start here
+
+//--ANALYSIS BEGIN
+// Read n stereo frames. Split so that no single call crosses a 65536-slot
+// memory block, which EEL2 does not guarantee to be contiguous.
+function acc_read(frame, n, dest) local(room)
+(
+  while (n > 0) (
+    room = min(n, floor((65536 - (dest % 65536))/2));
+    GetAudioAccessorSamples(ACC, SR, 2, ACC_T0 + frame/SR, room, dest);
+    frame += room; dest += room*2; n -= room;
+  );
+);
+
+// Seven ranges, one per main colour. Each is centred (log) on its colour:
+// 36, 93, 239, 616, 1587, 4087 and 10528 Hz.
+function band_centre(i) ( 14*2.576^(i + 1); );
+function band_edge(i) ( 14*2.576^(i + 0.5); );   // lower edge of range i (i >= 1)
+
+function setup_tables() local(kk)
+(
+  kk = 0;
+  loop(FFT_N, HANN[kk] = 0.5 - 0.5*cos(2*$pi*kk/FFT_N); kk += 1;);
+  B0 = max(1, ceil(F_MIN*FFT_N/SR));
+  B1 = min(FFT_N/2 - 1, floor(F_MAX*FFT_N/SR));
+  BEDGE[0] = B0;
+  kk = 1;
+  loop(NBAND - 1, BEDGE[kk] = max(B0, min(B1, ceil(band_edge(kk)*FFT_N/SR))); kk += 1;);
+  BEDGE[NBAND] = B1 + 1;
+  DPAD = (FFT_N - HOP)/2;
+);
+
+// Lay out the per-hop arrays. Returns 0 if the song is too long for memory.
+function alloc(nh) local(maxh)
+(
+  maxh = nh + CHH + 1;
+  A_LR = R0;          A_LL = A_LR + maxh; A_RR = A_LL + maxh;
+  A_PK = A_RR + maxh; A_EM = A_PK + maxh; A_ES = A_EM + maxh;
+  A_CO = A_ES + maxh;
+  A_BM = A_CO + maxh; A_BS = A_BM + maxh*NBAND;   // energy per range, Mid and Side
+  A_BS + maxh*NBAND < __memtop();
+);
+
+// Fill BUF with CHH*HOP + FFT_N frames, starting DPAD samples before hop h0.
+function read_chunk(h0) local(rs, n, off)
+(
+  rs  = h0*HOP - DPAD;
+  n   = CHH*HOP + FFT_N;
+  memset(BUF, 0, n*2);
+  off = rs < 0 ? -rs : 0;
+  acc_read(rs + off, n - off, BUF + off*2);
+);
+
+// Energy of Mid and Side in each range. The FFT holds Mid in the real part and
+// Side in the imaginary part, so one transform gives both.
+function band_energy(z, dm, ds) local(i, b, c, xa, xb, ya, yb, q1, q2, em, es)
+(
+  i = 0;
+  loop(NBAND,
+    em = es = 0;
+    b = BEDGE[i];
+    loop(BEDGE[i+1] - BEDGE[i],
+      c = FFT_N - b;
+      xa = z[b*2]; ya = z[b*2+1]; xb = z[c*2]; yb = z[c*2+1];
+      q1 = xa + xb; q2 = ya - yb; em += q1*q1 + q2*q2;
+      q1 = ya + yb; q2 = xb - xa; es += q1*q1 + q2*q2;
+      b += 1;
+    );
+    dm[i] = em; ds[i] = es;
+    i += 1;
+  );
+);
+
+function process_chunk(h0) local(j, h, p, kk, l, r, md, sd, w, slr, sll, srr, pk, em, es)
+(
+  read_chunk(h0);
+  j = 0;
+  loop(CHH,
+    h = h0 + j;
+    h < NH ? (
+      // time-domain sums for this hop
+      p = BUF + (DPAD + j*HOP)*2;
+      slr = sll = srr = pk = em = es = 0;
+      loop(HOP,
+        l = p[0]; r = p[1];
+        slr += l*r; sll += l*l; srr += r*r;
+        md = (l + r)*0.5; sd = (l - r)*0.5;
+        em += md*md; es += sd*sd;
+        abs(md) > pk ? pk = abs(md);
+        p += 2;
+      );
+      A_LR[h] = slr; A_LL[h] = sll; A_RR[h] = srr;
+      A_PK[h] = pk;  A_EM[h] = em;  A_ES[h] = es;
+
+      // FFT window centred on the hop
+      p = BUF + j*HOP*2;
+      kk = 0;
+      loop(FFT_N,
+        w = HANN[kk]; l = p[0]; r = p[1];
+        FFTM[kk*2] = (l + r)*0.5*w; FFTM[kk*2+1] = (l - r)*0.5*w;
+        p += 2; kk += 1;
+      );
+      fft(FFTM, FFT_N); fft_permute(FFTM, FFT_N);
+      band_energy(FFTM, A_BM + h*NBAND, A_BS + h*NBAND);
+    );
+    j += 1;
+  );
+);
+
+// Correlation per hop over a centred window of K hops, plus global maxima.
+function finish_analysis() local(h, i, i0, n, slr, sll, srr, gate)
+(
+  K = max(1, floor(N_CYCLES/F_LOW*SR/HOP + 0.5));
+  gate = 10^(GATE_DB/10);
+  MAXPK = MAXRMS = 0;
+  h = 0;
+  loop(NH,
+    i0 = max(0, h - floor(K/2));
+    n = min(K, NH - i0);
+    slr = sll = srr = 0;
+    i = i0;
+    loop(n, slr += A_LR[i]; sll += A_LL[i]; srr += A_RR[i]; i += 1;);
+    A_CO[h] = ((sll + srr)/(2*n*HOP) < gate || sll <= 0 || srr <= 0) ? -9 : slr/sqrt(sll*srr);
+    MAXPK  = max(MAXPK, A_PK[h]);
+    MAXRMS = max(MAXRMS, sqrt(max(A_EM[h], A_ES[h])/HOP));
+    h += 1;
+  );
+  MAXPK  <= 0 ? MAXPK = 1;
+  MAXRMS <= 0 ? MAXRMS = 1;
+  WIN_MS = K*HOP/SR*1000;
+);
+//--ANALYSIS END
+
+//==================== REAPER GLUE ====================
+function start_analysis() local(src, len_s)
+(
+  ACC ? (DestroyAudioAccessor(ACC); ACC = 0;);
+  STATE = 0;
+  ITEM = GetSelectedMediaItem(0, 0);
+  TAKE = ITEM ? GetActiveTake(ITEM) : 0;
+  !TAKE || TakeIsMIDI(TAKE) ? (
+    strcpy(#status, "Select a stereo audio item, then press A (or right-click > Analyse).");
+  ) : (
+    src = GetMediaItemTake_Source(TAKE);
+    SR  = GetMediaSourceSampleRate(src);
+    SR <= 0 ? SR = 48000;
+    GetSetMediaItemTakeInfo_String(TAKE, "P_NAME", #takename, 0);
+    ITEM_POS = GetMediaItemInfo_Value(ITEM, "D_POSITION");
+    ACC    = CreateTakeAudioAccessor(TAKE);
+    ACC_T0 = GetAudioAccessorStartTime(ACC);
+    len_s  = GetAudioAccessorEndTime(ACC) - ACC_T0;
+    NH     = floor(len_s*SR/HOP);
+    DUR    = NH*HOP/SR;
+    NH < 2 ? (
+      strcpy(#status, "That item is too short to analyse.");
+    ) : !alloc(NH) ? (
+      strcpy(#status, "That item is too long for this script's memory.");
+    ) : (
+      setup_tables();
+      H_NEXT = 0;
+      STATE = 1;
+      DIRTY = 1;
+    );
+  );
+);
+
+function analysis_step() local(t)
+(
+  t = time_precise();
+  while (STATE == 1 && time_precise() - t < BUDGET) (
+    process_chunk(H_NEXT);
+    H_NEXT += CHH;
+    H_NEXT >= NH ? (
+      finish_analysis();
+      DestroyAudioAccessor(ACC); ACC = 0;
+      STATE = 2; DIRTY = 1;
+    );
+  );
+);
+
+//==================== DRAWING ====================
+function col(r, g, b) ( gfx_set(r/255, g/255, b/255, 1); );
+
+function corr_col(v)
+(
+  v >= C_MID && v <= C_POS ? col(63, 196, 106) : v >= C_NEG && v < -C_MID ? col(255, 128, 26) : col(242, 204, 51);
+);
+
+function spec_col(lf, dim) local(i, a, b, u, r, g, bl)
+(
+  lf <= log(STOPS[0]) ? (i = 0; u = 0;) :
+  lf >= log(STOPS[(NSTOPS-1)*4]) ? (i = NSTOPS - 2; u = 1;) : (
+    i = 0;
+    while (lf > log(STOPS[(i+1)*4])) ( i += 1; );
+    a = log(STOPS[i*4]); b = log(STOPS[(i+1)*4]);
+    u = (lf - a)/(b - a);
+  );
+  r  = STOPS[i*4+1] + (STOPS[(i+1)*4+1] - STOPS[i*4+1])*u;
+  g  = STOPS[i*4+2] + (STOPS[(i+1)*4+2] - STOPS[i*4+2])*u;
+  bl = STOPS[i*4+3] + (STOPS[(i+1)*4+3] - STOPS[i*4+3])*u;
+  gfx_set(r/255*dim, g/255*dim, bl/255*dim, 1);
+);
+
+// Range with the most energy over hops h0..h0+n-1.
+function strongest(a, h0, n) local(i, h, e, best, bi)
+(
+  best = -1; bi = 0;
+  i = 0;
+  loop(NBAND,
+    e = 0; h = h0;
+    loop(n, e += a[h*NBAND + i]; h += 1;);
+    e > best ? (best = e; bi = i;);
+    i += 1;
+  );
+  bi;
+);
+
+function t2x(t) ( X0 + t/DUR*PW; );
+
+function vdots(x, ya, yb) local(y)
+(
+  y = ya;
+  while (y < yb) ( gfx_line(x, y, x, min(y + S, yb)); y += 4*S; );
+);
+
+function layout()
+(
+  IMG_W = gfx_w; IMG_H = gfx_h;
+  X0 = 36*S; PW = max(10, IMG_W - X0 - 10*S);
+  Y_HEAD = 4*S;
+  Y_REG  = 22*S;            // region strip
+  Y_3A   = Y_REG + 16*S;
+  avail  = IMG_H - Y_3A - 40*S;
+  Y_3B   = Y_3A + floor(avail*0.5) - 3*S;
+  Y_4A   = Y_3B + 6*S;
+  Y_4B   = Y_3A + avail;
+  Y_RUL  = Y_4B + 3*S;
+  Y_LEG  = Y_RUL + 18*S;
+);
+
+function draw_markers() local(i, n, nm, nr, isrgn, pos, rend, idx, c, cr, cg, cb, xa, xb, tw, th)
+(
+  CountProjectMarkers(0, nm, nr);
+  n = nm + nr;
+  gfx_setfont(2);
+  // regions first (strip), then markers (lines + flags)
+  i = 0;
+  loop(n,
+    EnumProjectMarkers3(0, i, isrgn, pos, rend, #mname, idx, c);
+    isrgn ? (
+      xa = t2x(max(0, pos - ITEM_POS)); xb = t2x(min(DUR, rend - ITEM_POS));
+      xb > xa + 1 && pos - ITEM_POS < DUR && rend > ITEM_POS ? (
+        c ? (ColorFromNative(c & 0xFFFFFF, cr, cg, cb); col(cr, cg, cb);) : col(110, 130, 160);
+        gfx_rect(xa, Y_REG, xb - xa - 1, 14*S, 1);
+        strlen(#mname) ? sprintf(#lab, "%d %s", idx, #mname) : sprintf(#lab, "%d", idx);
+        gfx_measurestr(#lab, tw, th);
+        tw > xb - xa - 6*S ? sprintf(#lab, "%d", idx);
+        gfx_measurestr(#lab, tw, th);
+        tw <= xb - xa - 4*S ? (
+          col(20, 20, 20); gfx_x = xa + 3*S; gfx_y = Y_REG + (14*S - th)/2; gfx_drawstr(#lab);
+        );
+        pos > ITEM_POS ? (col(225, 225, 225); vdots(xa, Y_3A, Y_4B););
+      );
+    );
+    i += 1;
+  );
+  i = 0;
+  loop(n,
+    EnumProjectMarkers3(0, i, isrgn, pos, rend, #mname, idx, c);
+    !isrgn && pos >= ITEM_POS && pos - ITEM_POS <= DUR ? (
+      xa = t2x(pos - ITEM_POS);
+      c ? (ColorFromNative(c & 0xFFFFFF, cr, cg, cb); col(cr, cg, cb);) : col(200, 60, 60);
+      strlen(#mname) ? sprintf(#lab, "%d %s", idx, #mname) : sprintf(#lab, "%d", idx);
+      gfx_measurestr(#lab, tw, th);
+      gfx_rect(xa, Y_REG, tw + 6*S, 14*S, 1);
+      col(245, 245, 245); gfx_x = xa + 3*S; gfx_y = Y_REG + (14*S - th)/2; gfx_drawstr(#lab);
+      vdots(xa, Y_3A, Y_4B);
+    );
+    i += 1;
+  );
+  gfx_setfont(1);
+);
+
+function draw_ruler() local(step, t, x, tp, tw, th)
+(
+  step = 1;
+  while (step < 3600 && PW/(DUR/step) < 70*S) (
+    step = step == 1 ? 2 : step == 2 ? 5 : step == 5 ? 10 : step == 10 ? 15 : step == 15 ? 30 : step == 30 ? 60 : step*2;
+  );
+  gfx_setfont(2);
+  t = ceil(ITEM_POS/step)*step;
+  while (t - ITEM_POS <= DUR) (
+    x = t2x(t - ITEM_POS);
+    col(150, 150, 150); gfx_line(x, Y_RUL, x, Y_RUL + 4*S);
+    tp = floor(t + 0.5);
+    sprintf(#lab, "%d:%02d", floor(tp/60), tp % 60);
+    gfx_measurestr(#lab, tw, th);
+    x + tw/2 <= IMG_W - 2*S ? ( gfx_x = x - tw/2; gfx_y = Y_RUL + 5*S; gfx_drawstr(#lab); );
+    t += step;
+  );
+  gfx_setfont(1);
+);
+
+function legend_box(str)
+(
+  gfx_rect(gfx_x, Y_LEG + 3*S, 9*S, 9*S, 1);
+  gfx_x += 13*S; gfx_y = Y_LEG + 2*S; col(150, 150, 150); gfx_drawstr(str);
+  gfx_x += 14*S;
+);
+function legend_item(r, g, b, str) ( col(r, g, b); legend_box(str); );
+function legend_freq(f, str) ( spec_col(log(f), 1); legend_box(str); );
+
+function build_image() local(x, h, h0, h1, pk, cs, cn, v, em, es, c3, hh3, c4, hh4, px, py, y, rgate, d)
+(
+  layout();
+  gfx_setimgdim(1, -1, -1);
+  gfx_setimgdim(1, IMG_W, IMG_H);
+  gfx_dest = 1;
+  col(27, 27, 27); gfx_rect(0, 0, IMG_W, IMG_H, 1);
+
+  // header
+  gfx_setfont(1);
+  col(225, 225, 225); gfx_x = X0; gfx_y = Y_HEAD; gfx_drawstr(#takename);
+  sprintf(#lab, "   correlation window %d ms (%d cycles of %d Hz)  |  FFT %d  |  %d Hz", WIN_MS + 0.5, N_CYCLES, F_LOW, FFT_N, SR);
+  col(150, 150, 150); gfx_drawstr(#lab);
+
+  // lanes
+  col(128, 128, 128);
+  gfx_rect(X0, Y_3A, PW, Y_3B - Y_3A, 1);
+  gfx_rect(X0, Y_4A, PW, Y_4B - Y_4A, 1);
+  c3 = (Y_3A + Y_3B)/2; hh3 = (Y_3B - Y_3A)/2 - 2*S;
+  c4 = (Y_4A + Y_4B)/2; hh4 = (Y_4B - Y_4A)/2 - 2*S;
+  rgate = 10^(GATE_DB/20);
+
+  // Display 3 background: mono downmix waveform
+  col(40, 40, 40);
+  x = 0;
+  loop(PW,
+    h0 = floor(x*NH/PW); h1 = max(h0 + 1, floor((x + 1)*NH/PW));
+    pk = 0; h = h0; loop(h1 - h0, pk = max(pk, A_PK[h]); h += 1;);
+    v = pk/MAXPK*hh3;
+    gfx_line(X0 + x, c3 - v, X0 + x, c3 + v);
+    x += 1;
+  );
+  col(70, 70, 70); x = X0; while (x < X0 + PW) ( gfx_line(x, c3, min(x + 2*S, X0 + PW), c3); x += 6*S; );
+
+  // Display 4: Mid up, Side down, same scale, coloured by the range with the most energy
+  x = 0;
+  loop(PW,
+    h0 = floor(x*NH/PW); h1 = max(h0 + 1, floor((x + 1)*NH/PW));
+    em = es = 0; h = h0;
+    loop(h1 - h0,
+      em = max(em, A_EM[h]); es = max(es, A_ES[h]);
+      h += 1;
+    );
+    v = sqrt(em/HOP);
+    v > rgate ? (spec_col(log(band_centre(strongest(A_BM, h0, h1 - h0))), 1); gfx_line(X0 + x, c4, X0 + x, c4 - v/MAXRMS*hh4););
+    v = sqrt(es/HOP);
+    v > rgate ? (spec_col(log(band_centre(strongest(A_BS, h0, h1 - h0))), 1); gfx_line(X0 + x, c4, X0 + x, c4 + v/MAXRMS*hh4););
+    x += 1;
+  );
+  col(20, 20, 20); gfx_line(X0, c4, X0 + PW, c4);
+
+  // Display 3 overlay: correlation line
+  px = -1;
+  x = 0;
+  loop(PW,
+    h0 = floor(x*NH/PW); h1 = max(h0 + 1, floor((x + 1)*NH/PW));
+    cs = cn = 0; h = h0;
+    loop(h1 - h0, A_CO[h] > -2 ? (cs += A_CO[h]; cn += 1;); h += 1;);
+    cn ? (
+      v = cs/cn; y = c3 - v*hh3;
+      corr_col(v);
+      px >= 0 ? (
+        d = 0; loop(max(2, floor(1.5*S + 0.5)), gfx_line(px, py + d, X0 + x, y + d); d += 1;);
+      ) : gfx_rect(X0 + x, y, 1, 2*S, 1);
+      px = X0 + x; py = y;
+    ) : px = -1;
+    x += 1;
+  );
+
+  // axis labels
+  gfx_setfont(2); col(150, 150, 150);
+  gfx_x = 6*S; gfx_y = Y_3A;             gfx_drawstr("+1");
+  gfx_x = 6*S; gfx_y = c3 - 6*S;         gfx_drawstr(" 0");
+  gfx_x = 6*S; gfx_y = Y_3B - 12*S;      gfx_drawstr("-1");
+  gfx_x = 6*S; gfx_y = Y_4A;             gfx_drawstr(" M");
+  gfx_x = 6*S; gfx_y = Y_4B - 12*S;      gfx_drawstr(" S");
+
+  draw_markers();
+  draw_ruler();
+
+  // legend
+  gfx_setfont(2);
+  gfx_x = X0;
+  legend_item(63, 196, 106, "+0.3..+0.8");
+  legend_item(242, 204, 51, "-0.3..+0.3, beyond +/-0.8");
+  legend_item(255, 128, 26, "-0.8..-0.3");
+  gfx_x += 20*S;
+  legend_freq(band_centre(0), "< 58 Hz");
+  legend_freq(band_centre(1), "58-149");
+  legend_freq(band_centre(2), "149-384");
+  legend_freq(band_centre(3), "384-988");
+  legend_freq(band_centre(4), "1-2.5k");
+  legend_freq(band_centre(5), "2.5-6.6k");
+  legend_freq(band_centre(6), "> 6.6k");
+  gfx_setfont(1);
+
+  gfx_dest = -1;
+);
+
+function draw_status() local(tw, th)
+(
+  gfx_setfont(1);
+  STATE == 1 ? sprintf(#status, "Analysing %s ... %d%%", #takename, 100*H_NEXT/NH);
+  gfx_measurestr(#status, tw, th);
+  col(200, 200, 200); gfx_x = (gfx_w - tw)/2; gfx_y = (gfx_h - th)/2; gfx_drawstr(#status);
+);
+
+function draw_cursor(t, r, g, b)
+(
+  t >= 0 && t <= DUR ? ( col(r, g, b); gfx_line(t2x(t), Y_REG, t2x(t), Y_4B); );
+);
+
+function toggle_dock() ( gfx_dock(gfx_dock(-1) & 1 ? 0 : 1); );
+
+function on_mouse() local(t, m)
+(
+  (mouse_cap & 1) && !(LAST_CAP & 1) && STATE == 2 &&
+    mouse_x >= X0 && mouse_x <= X0 + PW && mouse_y >= Y_REG && mouse_y <= Y_4B ? (
+      t = (mouse_x - X0)/PW*DUR;
+      SetEditCurPos(ITEM_POS + t, 0, 1);
+  );
+  (mouse_cap & 2) && !(LAST_CAP & 2) ? (
+    gfx_x = mouse_x; gfx_y = mouse_y;
+    m = gfx_showmenu("Analyse selected item (A)|Dock / undock (D)||Close");
+    m == 1 ? start_analysis() : m == 2 ? toggle_dock() : m == 3 ? QUIT = 1;
+  );
+  LAST_CAP = mouse_cap;
+);
+
+// Display scale (2 on Retina). Checked every frame: it changes when the window
+// moves to another monitor or is docked.
+function check_scale() local(ns)
+(
+  ns = max(1, gfx_ext_retina);
+  ns != S ? (
+    S = ns; DIRTY = 1;
+    gfx_setfont(1, "Helvetica", floor(13*S));
+    gfx_setfont(2, "Helvetica", floor(11*S));
+    gfx_setfont(1);
+  );
+);
+
+function main() local(c, psc)
+(
+  check_scale();
+  STATE == 1 ? analysis_step();
+  (gfx_w != LW || gfx_h != LH) ? (DIRTY = 1; LW = gfx_w; LH = gfx_h;);
+  psc = GetProjectStateChangeCount(0);
+  psc != LPSC ? (DIRTY = 1; LPSC = psc;);
+  STATE == 2 && DIRTY ? (build_image(); DIRTY = 0;);
+
+  col(27, 27, 27); gfx_rect(0, 0, gfx_w, gfx_h, 1);
+  STATE == 2 ? (
+    gfx_x = gfx_y = 0; gfx_blit(1, 1, 0);
+    draw_cursor(GetCursorPosition() - ITEM_POS, 120, 170, 255);
+    GetPlayState() & 1 ? draw_cursor(GetPlayPosition() - ITEM_POS, 255, 255, 255);
+  ) : draw_status();
+
+  on_mouse();
+  c = gfx_getchar();
+  c == 97 || c == 65 ? start_analysis();   // A
+  c == 100 || c == 68 ? toggle_dock();     // D
+  gfx_update();
+  c >= 0 && !QUIT ? defer("main();") : gfx_quit();
+);
+
+function on_exit()
+(
+  ACC ? DestroyAudioAccessor(ACC);
+  sprintf(#ds, "%d", gfx_dock(-1));
+  SetExtState("StereoMeteringTools", "dock", #ds, 1);
+);
+
+//==================== START ====================
+set_stops();
+DOCK = 0;
+GetExtState(#ds, "StereoMeteringTools", "dock") ? match("%d", #ds, DOCK);
+gfx_ext_retina = 1;
+gfx_init("Stereo Metering Tools", 1200, 420, DOCK);
+LPSC = -1;
+atexit("on_exit();");
+start_analysis();
+main();
