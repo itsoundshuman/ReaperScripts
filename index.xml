@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<index version="1" name="It Sounds Human" commit="8cf9724bac096ce2d9adabbbb1692ae5df71a425">
+<index version="1" name="It Sounds Human" commit="e004a0cf9e1630ea5b35062d8ef0303dc02f340e">
   <category name="Items">
     <reapack name="Strip Silence (It Sounds Human).lua" type="script" desc="Strip Silence - 4 actions (It Sounds Human)">
       <metadata>
@@ -55,6 +55,37 @@ Changes in 3.02:
         <source main="main" file="Strip Silence - Shared (It Sounds Human).lua">https://github.com/itsoundshuman/ReaperScripts/raw/8cf9724bac096ce2d9adabbbb1692ae5df71a425/Items/Strip%20Silence%20-%20Shared%20(It%20Sounds%20Human).lua</source>
         <source main="main" file="Strip Silence - Shared &amp; Ripple (It Sounds Human).lua">https://github.com/itsoundshuman/ReaperScripts/raw/8cf9724bac096ce2d9adabbbb1692ae5df71a425/Items/Strip%20Silence%20-%20Shared%20&amp;%20Ripple%20(It%20Sounds%20Human).lua</source>
         <source file="Silence Edit Core (No Load, Keep Here).lua">https://github.com/itsoundshuman/ReaperScripts/raw/8cf9724bac096ce2d9adabbbb1692ae5df71a425/Items/Silence%20Edit%20Core%20(No%20Load,%20Keep%20Here).lua</source>
+      </version>
+    </reapack>
+  </category>
+  <category name="Meters">
+    <reapack name="Multiband Lissajous (It Sounds Human).jsfx" type="effect" desc="Multiband Lissajous + Correlation (It Sounds Human)">
+      <metadata>
+        <description><![CDATA[{\rtf1\ansi\deff0{\fonttbl{\f0 \fswiss Helvetica;}{\f1 \fmodern Courier;}}
+{\colortbl;\red255\green0\blue0;\red0\green0\blue255;}
+\widowctrl\hyphauto
+
+{\pard \ql \f0 \sa180 \li0 \fi0 \outlinelevel0 \b \fs36 Multiband Lissajous + Correlation\par}
+{\pard \ql \f0 \sa180 \li0 \fi0 Shows the stereo image and the correlation of a track or mix, split into 3 to 5 bands. Audio passes through untouched, with zero latency.\par}
+{\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab {\b Bands:} + adds a crossover on top and - removes the top one.\par}
+{\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab {\b Detect key:} play the verse or chorus for at least 30 seconds, then click one of the two keys it suggests. E is major, Em is minor.\par}
+{\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab {\b Crossovers:} one per octave, on the flat 2 and the 4th of the key. Drag them to set your own.\par}
+{\pard \ql \f0 \sa0 \li360 \fi-360 \bullet \tx360\tab {\b Show controls:} key presets, band slope, averaging, source, layout, colors and test signals.\sa180\par}
+{\pard \ql \f0 \sa180 \li0 \fi0 The key is an estimate, so check it by ear.\par}
+}
+]]></description>
+        <link rel="website" href="https://www.youtube.com/@itsoundshuman">YouTube</link>
+        <link rel="website" href="https://www.instagram.com/itsoundshuman">Instagram</link>
+      </metadata>
+      <version name="0.13" author="Juanchis" time="2026-12-25T01:07:07Z">
+        <changelog><![CDATA[Effect:
+- Multiband Lissajous + Correlation: stereo image and correlation per band, with the crossovers set by the key of the song.
+
+First public version:
+- 3 to 5 bands, one crossover per octave.
+- Detect key: listens for 30 to 60 seconds and shows the two most likely keys. Click one to set the crossovers.
+- Layouts: Grid, Overlay and Energy map.]]></changelog>
+        <source file="../Multiband Lissajous (It Sounds Human).jsfx">https://github.com/itsoundshuman/ReaperScripts/raw/e004a0cf9e1630ea5b35062d8ef0303dc02f340e/Meters/Multiband%20Lissajous%20(It%20Sounds%20Human).jsfx</source>
       </version>
     </reapack>
   </category>
